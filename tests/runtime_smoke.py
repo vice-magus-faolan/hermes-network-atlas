@@ -35,6 +35,32 @@ def _database_dump(database: Path) -> list[str]:
         return list(connection.iterdump())
 
 
+def _assert_refused_update(dispatch, entry, params: dict, key: str) -> None:
+    """Accept only the core's own named non-invocation or Atlas's strict refusal.
+
+    Newer stock cores refuse an undeclared key on a closed plugin schema before the
+    handler runs, so that result has no Atlas ``applied`` field. Accept that form only
+    when the real core validator refuses these exact arguments and the result is that
+    refusal verbatim; otherwise the handler ran and must report ``applied: False``.
+    """
+    try:
+        from tools.arg_validation import check_tool_args
+    except ImportError:  # cores without pre-handler argument checks
+        core = None
+    else:
+        core = check_tool_args(entry, params)[0]
+    result = dispatch("network_update", params)
+    if core is not None:
+        assert result == json.loads(core), (result, core)
+        named = f"{key}: not a parameter of network_update. The tool was NOT invoked."
+        assert result["error"].startswith(named), result
+    else:
+        assert "error" in result and result["applied"] is False, result
+    # Atlas stays strict on its own, whether or not the core refused first.
+    strict = json.loads(entry.handler(params))
+    assert "error" in strict and strict["applied"] is False, strict
+
+
 def _profile_switch_smoke(home, ctx, dispatch, command, batch_id=None):
     """Re-enter the SAME registered callbacks with real native profile settings."""
     original = dispatch("network_query", {})
@@ -518,9 +544,12 @@ def main() -> int:
               "explanation": "fixture inference"}
     inference = dispatch("network_update", params, source="user", operator=True)
     assert inference["update"]["source"] == "inference" and inference["applied"] and inference["persisted"]
+    update_entry = registry.get_entry("network_update", scope=manager.scope_key)
+    database = home / "plugin-data" / "network-atlas" / "atlas.sqlite3"
+    before = _database_dump(database)
     for key in ("source", "command", "permissions", "attestation"):
-        bad = dispatch("network_update", {**params, key: "user"})
-        assert "error" in bad and not bad["applied"]
+        _assert_refused_update(dispatch, update_entry, {**params, key: "user"}, key)
+        assert _database_dump(database) == before, key
     command = get_plugin_command_handler("network")
     assert command is not None
     assert json.loads(command("status"))["known_devices"] == 1
