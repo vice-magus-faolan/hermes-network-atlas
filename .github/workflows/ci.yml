@@ -1,6 +1,9 @@
 name: Verify
 on:
+  # Topic branches verify through their pull request; pushing them must not
+  # start a duplicate run. Default-branch pushes still run the full matrix.
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -14,13 +17,14 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Four sequential stock releases; each pin previously took about 12 minutes.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify stock Hermes v0.21.7 and v0.22.5
+      - name: Verify stock Hermes v0.21.7, v0.22.5, v0.23.6 and v1.0.7
         shell: bash
         run: |
           set -eu
@@ -30,9 +34,17 @@ jobs:
             git show df5268aa0380aaea5a6dd6a199c94f9382ee965d:"$file" > "$baseline/$file"
           done
           chmod 644 "$baseline"/*.py
-          for ref in v0.21.7 v0.22.5; do
+          # Each tag is paired with its full upstream source commit; the image
+          # build fails when the tag resolves elsewhere or the selected CLI differs.
+          for pin in \
+            v0.21.7=71d34bad1045610252eda02ee79549436896e784 \
+            v0.22.5=bf0203a794a07aac3ff764972ab9087baa4e4f4e \
+            v0.23.6=a6d60eda2aa6d0bf59189a79647ca8e35600a141 \
+            v1.0.7=364f6582025d4c9c85690e1030924699f175b02d; do
             (
+              ref=${pin%%=*}; commit=${pin#*=}
               name=atlas-tests-${{ github.run_id }}-${{ github.run_attempt }}-$ref
+              image=hermes-network-atlas-tests:$ref
               cleanup() {
                 rc=$?; trap - EXIT; failed=0
                 if docker container inspect "$name" >/dev/null 2>&1; then
@@ -44,17 +56,25 @@ jobs:
                   remaining=$(docker "$kind" ls -q --filter "label=atlas.test-run=$name") || failed=1
                   test -z "$remaining" || failed=1
                 done
+                # Release this pin's image before the next build; report space used.
+                if docker image inspect "$image" >/dev/null 2>&1; then
+                  docker image rm "$image" >/dev/null || failed=1
+                fi
+                df -h / /var/lib/docker 2>/dev/null || true
                 if [ "$failed" -ne 0 ]; then printf 'Owned-resource cleanup failed\n' >&2; [ "$rc" -ne 0 ] || rc=1; fi
                 exit "$rc"
               }
               trap cleanup EXIT
               trap 'exit 130' HUP INT TERM
-              docker build --build-arg HERMES_REF="$ref" --file docker/validation.Dockerfile --tag hermes-network-atlas-tests:local .
+              printf '::group::Hermes %s (%s)\n' "$ref" "$commit"
+              docker build --build-arg HERMES_REF="$ref" --build-arg HERMES_COMMIT="$commit" \
+                --file docker/validation.Dockerfile --tag "$image" .
               # Report baseline debt separately; the product entrypoint enforces 15.
               if [ "$ref" = v0.22.5 ]; then
-                docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,src=$baseline,dst=/baseline,readonly" hermes-network-atlas-tests:local ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' /baseline
-                docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges hermes-network-atlas-tests:local ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' __init__.py config.py commands.py tools.py conversion.py endpoints.py endpoint_continuation.py host_schedule.py batches.py storage.py topology.py query.py reconcile.py
+                docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,src=$baseline,dst=/baseline,readonly" "$image" ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' /baseline
+                docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges "$image" ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' __init__.py config.py commands.py tools.py conversion.py endpoints.py endpoint_continuation.py host_schedule.py batches.py storage.py topology.py query.py reconcile.py
               fi
-              docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges hermes-network-atlas-tests:local
+              docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges "$image"
+              printf '::endgroup::\n'
             )
           done

@@ -6,10 +6,15 @@ Reading inventory does not require scan or SSH grants.
 ## Installation and support
 
 Use stock Hermes **>=0.21.7** and its supported Python runtime (>=3.11).
-As of 2026-10-26, CI targets Hermes v0.21.7 (oldest tested stable release) and
-v0.22.5 (latest stable release checked that date) on Linux x86_64 and arm64.
-There is no Hermes upper bound, following its additive plugin contract;
-other releases are not individually verified.
+As of 2026-12-19, CI tests stock Hermes v0.21.7 (manifest minimum), v0.22.5,
+v0.23.6 and v1.0.7 (latest stable release checked that date) on Linux x86_64
+and arm64, each pinned to its full upstream commit. There is no Hermes upper
+bound, following its additive plugin contract; releases between and after those
+pins are admitted but not individually verified.
+Hermes v1.0.7 turns plugin auto-update on by default. An install made with
+`--ref COMMIT_SHA` is recorded as pinned (the tests assert this on every pin),
+and stock Hermes refuses to move a pinned Git install without an explicit
+operator update, so Atlas stays at the reviewed commit.
 The plugin declares `ruamel.yaml>=0.18.16,<0.19` for bounded legacy-policy parsing
 during explicit conversion and recovery-path comparison; legacy grants are never
 a runtime policy fallback.
@@ -92,7 +97,7 @@ existing grants.
 
 Keep the selected profile home and native configuration private (0700/0600 is
 the recommended operator boundary, not a guarantee Atlas enforces). On Linux
-with stock Hermes v0.22.5, the public storage helper creates `plugin-data/` and
+with the tested stock Hermes releases, the public storage helper creates `plugin-data/` and
 `plugin-data/network-atlas/` using the process umask: 0755 under 0022, 0700 under
 0077. Even a query can create these directories without initializing a database.
 Atlas creates a new database as 0600 and resets the selected database file to
@@ -819,10 +824,11 @@ hermes -p PROFILE plugins remove network-atlas
 hermes -p PROFILE plugins list
 ```
 
-In stock v0.21.7 and v0.22.5, disable marks Atlas disabled in the selected profile
+In the tested stock releases, disable marks Atlas disabled in the selected profile
 but retains its settings, including the database binding. Remove deletes the
 installed plugin code and its config entry, including that binding. Neither
-erases inventory or exports.
+erases inventory or exports. Remove is exercised on every CI pin; disable was
+checked on v0.21.7 and v0.22.5, and stock `cmd_disable` is identical in v1.0.7.
 After disable, privately inspect the actual native config:
 
 ```sh

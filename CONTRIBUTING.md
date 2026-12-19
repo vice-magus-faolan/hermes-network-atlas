@@ -3,8 +3,12 @@
 This project is licensed GPL-3.0-or-later. Read [README.md](README.md),
 [SECURITY.md](SECURITY.md), and the relevant feature guide before changing behavior.
 
-Run `python3 -m pytest -q` as a non-root user with official Hermes v0.21.7 or v0.22.5,
-its installed `hermes` CLI on PATH, and requirements-test.txt. The native installer
+Run `python3 -m pytest -q` as a non-root user with an official tested Hermes release
+(v0.21.7, v0.22.5, v0.23.6 or v1.0.7), its installed `hermes` CLI on PATH, and
+requirements-test.txt. Set `NETWORK_ATLAS_EXPECTED_HERMES_REF` to the release tag
+and `NETWORK_ATLAS_EXPECTED_HERMES_COMMIT` to its full upstream commit: the
+compatibility tests fail unless the CLI actually selected reports that release
+from an unmodified checkout at that commit. The native installer
 tests need network for dependency resolution; Atlas application fixtures refuse
 Python network connections. Docker adds network isolation for application-test
 children. Add behavioral tests for changed behavior; regression tests should prove
@@ -21,12 +25,31 @@ docker build --file docker/validation.Dockerfile --tag hermes-network-atlas-test
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges hermes-network-atlas-tests:local
 ```
 
-The build runs tests/test_compatibility.py online. The container runs everything
-else without network. The default is Hermes v0.22.5; use
-`--build-arg HERMES_REF=v0.21.7` to test the oldest supported release in the CI matrix.
-As of 2026-10-26, v0.21.7 is the manifest minimum and oldest tested stable release;
-v0.22.5 is the latest stable release checked that date. Other releases are not
-individually verified; the manifest has no upper bound.
+The build runs tests/test_compatibility.py online: selected-runtime identity, a
+pinned local-Git `plugins install --ref ... --yes-deps --enable`, and directory
+enablement in fresh non-root homes. The container runs everything else without
+network. The default is Hermes v1.0.7. Select another CI pin with both build
+arguments; a tag and commit that do not match fail the build:
+
+| Release | `HERMES_COMMIT` |
+| --- | --- |
+| v0.21.7 (manifest minimum) | 71d34bad1045610252eda02ee79549436896e784 |
+| v0.22.5 | bf0203a794a07aac3ff764972ab9087baa4e4f4e |
+| v0.23.6 | a6d60eda2aa6d0bf59189a79647ca8e35600a141 |
+| v1.0.7 (latest stable, 2026-12-19) | 364f6582025d4c9c85690e1030924699f175b02d |
+
+```sh
+docker build --build-arg HERMES_REF=v0.21.7 \
+  --build-arg HERMES_COMMIT=71d34bad1045610252eda02ee79549436896e784 \
+  --file docker/validation.Dockerfile --tag hermes-network-atlas-tests:v0.21.7 .
+```
+
+Each pin builds a multi-gigabyte image; check free Docker space first and remove your own test
+tags afterwards. Releases between and after these pins are admitted by the
+manifest (no upper bound) but not individually verified; an untested release is
+a support gap, not a demonstrated failure. Package metadata can lag the tag
+(v1.0.7's `pyproject.toml` says 1.0.6), so identity is checked from the selected
+CLI's own report and its source commit, not from package metadata.
 
 ## Style and changes
 
