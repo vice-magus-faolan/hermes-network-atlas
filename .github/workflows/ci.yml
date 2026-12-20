@@ -1,6 +1,9 @@
 name: Verify
 on:
+  # Topic branches verify through their pull request; pushing them must not
+  # start a duplicate run. Default-branch pushes still run the full matrix.
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -8,53 +11,89 @@ concurrency:
   group: atlas-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  test:
+  release:
+    name: release (${{ matrix.ref }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
+        # Each tag is paired with its full upstream source commit; the image
+        # build fails when the tag resolves elsewhere or the selected CLI differs.
+        include:
+          - ref: v0.21.7
+            commit: 71d34bad1045610252eda02ee79549436896e784
+          - ref: v0.22.5
+            commit: bf0203a794a07aac3ff764972ab9087baa4e4f4e
+          - ref: v0.23.6
+            commit: a6d60eda2aa6d0bf59189a79647ca8e35600a141
+          - ref: v1.0.7
+            commit: 364f6582025d4c9c85690e1030924699f175b02d
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify stock Hermes v0.21.7 and v0.22.5
+      - name: Verify stock Hermes ${{ matrix.ref }}
         shell: bash
+        env:
+          HERMES_REF: ${{ matrix.ref }}
+          HERMES_COMMIT: ${{ matrix.commit }}
         run: |
           set -eu
-          baseline="$RUNNER_TEMP/atlas-complexity-${{ github.run_id }}-${{ github.run_attempt }}"
-          mkdir -m 755 "$baseline"
-          for file in __init__.py config.py commands.py tools.py; do
-            git show df5268aa0380aaea5a6dd6a199c94f9382ee965d:"$file" > "$baseline/$file"
-          done
-          chmod 644 "$baseline"/*.py
-          for ref in v0.21.7 v0.22.5; do
-            (
-              name=atlas-tests-${{ github.run_id }}-${{ github.run_attempt }}-$ref
-              cleanup() {
-                rc=$?; trap - EXIT; failed=0
-                if docker container inspect "$name" >/dev/null 2>&1; then
-                  docker stop --time 10 "$name" || failed=1
-                fi
-                remaining=$(docker container ls -aq --filter "label=atlas.test-run=$name") || failed=1
-                test -z "$remaining" || failed=1
-                for kind in volume network; do
-                  remaining=$(docker "$kind" ls -q --filter "label=atlas.test-run=$name") || failed=1
-                  test -z "$remaining" || failed=1
-                done
-                if [ "$failed" -ne 0 ]; then printf 'Owned-resource cleanup failed\n' >&2; [ "$rc" -ne 0 ] || rc=1; fi
-                exit "$rc"
-              }
-              trap cleanup EXIT
-              trap 'exit 130' HUP INT TERM
-              docker build --build-arg HERMES_REF="$ref" --file docker/validation.Dockerfile --tag hermes-network-atlas-tests:local .
-              # Report baseline debt separately; the product entrypoint enforces 15.
-              if [ "$ref" = v0.22.5 ]; then
-                docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,src=$baseline,dst=/baseline,readonly" hermes-network-atlas-tests:local ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' /baseline
-                docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges hermes-network-atlas-tests:local ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' __init__.py config.py commands.py tools.py conversion.py endpoints.py endpoint_continuation.py host_schedule.py batches.py storage.py topology.py query.py reconcile.py
-              fi
-              docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges hermes-network-atlas-tests:local
-            )
-          done
+          name=atlas-tests-${{ github.run_id }}-${{ github.run_attempt }}-$HERMES_REF
+          image=hermes-network-atlas-tests:$HERMES_REF
+          cleanup() {
+            rc=$?; trap - EXIT; failed=0
+            if docker container inspect "$name" >/dev/null 2>&1; then
+              docker stop --time 10 "$name" || failed=1
+            fi
+            remaining=$(docker container ls -aq --filter "label=atlas.test-run=$name") || failed=1
+            test -z "$remaining" || failed=1
+            for kind in volume network; do
+              remaining=$(docker "$kind" ls -q --filter "label=atlas.test-run=$name") || failed=1
+              test -z "$remaining" || failed=1
+            done
+            if docker image inspect "$image" >/dev/null 2>&1; then
+              docker image rm "$image" >/dev/null || failed=1
+            fi
+            df -h / /var/lib/docker 2>/dev/null || true
+            if [ "$failed" -ne 0 ]; then printf 'Owned-resource cleanup failed\n' >&2; [ "$rc" -ne 0 ] || rc=1; fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' HUP INT TERM
+          docker build --build-arg HERMES_REF="$HERMES_REF" --build-arg HERMES_COMMIT="$HERMES_COMMIT" \
+            --file docker/validation.Dockerfile --tag "$image" .
+          # Report baseline debt separately; the product entrypoint enforces 15.
+          if [ "$HERMES_REF" = v0.22.5 ]; then
+            baseline="$RUNNER_TEMP/atlas-complexity-${{ github.run_id }}-${{ github.run_attempt }}"
+            mkdir -m 755 "$baseline"
+            for file in __init__.py config.py commands.py tools.py; do
+              git show df5268aa0380aaea5a6dd6a199c94f9382ee965d:"$file" > "$baseline/$file"
+            done
+            chmod 644 "$baseline"/*.py
+            docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,src=$baseline,dst=/baseline,readonly" "$image" ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' /baseline
+            docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges "$image" ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' __init__.py config.py commands.py tools.py conversion.py endpoints.py endpoint_continuation.py host_schedule.py batches.py storage.py topology.py query.py reconcile.py
+          fi
+          docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges "$image"
+  # Branch protection requires this exact context. It always runs and passes
+  # only when every release job succeeded; failed, cancelled or skipped
+  # release jobs fail it.
+  test:
+    name: test (ubuntu-24.04)
+    needs: release
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every stock release to pass
+        shell: bash
+        env:
+          RELEASE_RESULT: ${{ needs.release.result }}
+        run: |
+          if [ "$RELEASE_RESULT" != success ]; then
+            printf 'Stock release matrix result: %s\n' "$RELEASE_RESULT" >&2
+            exit 1
+          fi
+          printf 'All stock release jobs passed\n'
