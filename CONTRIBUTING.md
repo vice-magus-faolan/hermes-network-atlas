@@ -28,8 +28,10 @@ docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges h
 The build runs tests/test_compatibility.py online: selected-runtime identity, a
 pinned local-Git `plugins install --ref ... --yes-deps --enable`, and directory
 enablement in fresh non-root homes. The container runs everything else without
-network. The default is Hermes v1.0.7. Select another CI pin with both build
-arguments; a tag and commit that do not match fail the build:
+network. The default is Hermes v1.0.7. CI runs each pin below as its own Linux
+x86_64 job; the required `test (ubuntu-24.04)` check passes only when every pin
+passes. Select another CI pin with both build arguments; a tag and commit that
+do not match fail the build:
 
 | Release | `HERMES_COMMIT` |
 | --- | --- |

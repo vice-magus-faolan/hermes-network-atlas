@@ -7,8 +7,8 @@ Reading inventory does not require scan or SSH grants.
 
 Use stock Hermes **>=0.21.7** and its supported Python runtime (>=3.11).
 As of 2026-12-19, CI tests stock Hermes v0.21.7 (manifest minimum), v0.22.5,
-v0.23.6 and v1.0.7 (latest stable release checked that date) on Linux x86_64
-and arm64, each pinned to its full upstream commit. There is no Hermes upper
+v0.23.6 and v1.0.7 (latest stable release checked that date) on Linux x86_64,
+each pinned to its full upstream commit. There is no Hermes upper
 bound, following its additive plugin contract; releases between and after those
 pins are admitted but not individually verified.
 Hermes v1.0.7 turns plugin auto-update on by default. An install made with

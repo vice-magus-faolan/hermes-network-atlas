@@ -10,8 +10,8 @@ administer infrastructure. No external database or background service is needed.
 
 Requires stock Hermes **>=0.21.7** and its supported Python runtime (>=3.11).
 As of 2026-12-19, CI tests stock Hermes v0.21.7 (manifest minimum), v0.22.5,
-v0.23.6 and v1.0.7 (latest stable release checked that date) on Linux x86_64
-and arm64, each pinned to its full upstream commit. The manifest follows
+v0.23.6 and v1.0.7 (latest stable release checked that date) on Linux x86_64,
+each pinned to its full upstream commit. The manifest follows
 Hermes's additive plugin contract without an upper bound; releases between and
 after those pins are admitted but not individually verified.
 
