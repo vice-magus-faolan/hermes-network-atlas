@@ -125,13 +125,15 @@ Atlas creates a device only from evidence that identifies it:
 - **An authorized SSH inspection.** An inspected alias becomes a device when its
   batch is reconciled; see the next section.
 
-Phones and laptops using private (randomized) Wi-Fi addresses, and most
-containers and virtual machines, use locally administered MACs: the second hex
-digit is 2, 6, A or E, as in `02:42:ac:11:00:02` or `da:a1:19:00:00:01`. These
-are not stable identities, so Atlas keeps their evidence as unresolved instead of
-creating devices. Ping responses and TCP/UDP endpoint results never create a
-device either, because an IP address alone does not identify one.
-On a typical home network the first map can therefore be empty.
+Phones and laptops using private (randomized) Wi-Fi addresses, Docker
+containers and some virtual machines use locally administered MACs: the second
+hex digit is 2, 6, A or E, as in `02:42:ac:11:00:02` or `da:a1:19:00:00:01`.
+These are not stable identities, so Atlas keeps their evidence as unresolved
+instead of creating devices. Ping responses that report no MAC, and TCP/UDP
+endpoint results, never create a device either, because an IP address alone does
+not identify one. A ping response that reports a universal MAC is handled like
+any other universal MAC. On a typical home network the first map can therefore
+be empty.
 
 ### If the map is empty
 
