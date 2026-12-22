@@ -5,18 +5,10 @@ Reading inventory does not require scan or SSH grants.
 
 ## Installation and support
 
-Use stock Hermes **>=0.21.7** and its supported Python runtime (>=3.11).
-As of 2026-12-19, CI tests stock Hermes v0.21.7 (manifest minimum), v0.22.5,
-v0.23.6 and v1.0.7 (latest stable release checked that date) on Linux x86_64,
-each pinned to its full upstream commit. There is no Hermes upper
-bound, following its additive plugin contract; releases between and after those
-pins are admitted but not individually verified.
-Hermes v1.0.7 turns plugin auto-update on by default. An install made with
-`--ref COMMIT_SHA` is recorded as pinned (the tests assert this on every pin),
-and stock Hermes refuses to move a pinned Git install without an explicit
-operator update, so Atlas stays at the reviewed commit.
+Supported Hermes releases are listed once, in the
+[README](../README.md#requirements-and-installation).
 The plugin declares `ruamel.yaml>=0.18.16,<0.19` for bounded legacy-policy parsing
-during explicit conversion and recovery-path comparison; legacy grants are never
+during explicit conversion and recovery-path comparison. Legacy grants are never
 a runtime policy fallback.
 
 Replace PROFILE with an existing profile's name (`default` for the default
@@ -31,16 +23,27 @@ git ls-remote https://github.com/vice-magus-faolan/hermes-network-atlas.git refs
 hermes -p PROFILE plugins install https://github.com/vice-magus-faolan/hermes-network-atlas.git --ref COMMIT_SHA --no-enable
 ```
 
-Before enabling, identify the profile's history. A **never-converted legacy**
-profile needs deliberate [first migration](#convert-legacy-policy-and-storage),
-not binding-only recovery to a new empty managed store. An **already-converted**
-profile retaining data after removal uses
-[Re-enable or reinstall with retained data](#re-enable-or-reinstall-with-retained-data)
-only after verifying the actual selected retained database and expected IDs/history.
-Restore only its binding, not legacy policy or an old full-grant config, which can
-reintroduce revoked collection grants. If history is uncertain or the selected data
-is missing, stop and inspect private records/backups; do not initialize a replacement.
-For a genuinely new installation with no retained history, continue with:
+Hermes asks before it installs `ruamel.yaml`. Without a terminal it skips the
+dependency and leaves the plugin unprepared until `plugins enable` prepares it.
+In a script, pass `--yes-deps` to consent in advance.
+
+### Before you enable
+
+Identify the profile's Atlas history first. Use exactly one case:
+
+- If you have never run `convert-legacy` and `network-atlas/config.yaml` or
+  `network-atlas/atlas.sqlite3` exists, follow
+  [first migration](#convert-legacy-policy-and-storage).
+- If you converted before and later removed the plugin, follow
+  [retained-data recovery](#re-enable-or-reinstall-with-retained-data).
+- If you can't tell which case applies, stop and check your backups before you
+  enable. A missing file or binding does not prove first use, and a successful
+  status with zero devices does not prove recovery.
+
+Never restore an old full-grant config or rerun conversion as a shortcut: either
+can bring back collection grants you revoked. A deliberate empty start is a
+separate [clean reset](#intentional-clean-reset-and-readback).
+For a new installation with no Atlas history, continue with:
 
 ```sh
 hermes -p PROFILE plugins enable network-atlas
@@ -57,6 +60,46 @@ immediately, while Atlas's Python tools wait for a new session. If no gateway
 responds, the CLI prints the fallback `hermes gateway restart` hint. A fresh CLI
 process loads enabled plugins when it starts. See
 [Hermes plugin documentation](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins).
+
+### Pinned installs, upgrades and rollback
+
+An install made with `--ref COMMIT_SHA` is recorded as pinned; the compatibility
+tests check this on every tested release. Hermes 0.23 added plugin auto-update
+(off by default there), and Hermes 1.0 turns it on by default. Its update check
+reports a pinned Git install as `pinned` and skips it, so Atlas stays at the
+commit you reviewed. You do not need to turn auto-update off for a pinned Atlas.
+Moving to another commit is always an explicit reinstall with a new `--ref`.
+
+To upgrade to NEW_SHA, or roll back to OLD_SHA:
+
+1. Stop every Atlas writer: sessions, gateways and other profiles that write
+   the same store.
+2. Make a private consistent backup of the selected database, as in
+   [back up retained data](#back-up-retained-data-before-removal-or-reset).
+3. Install the chosen commit over the current one. `--force` replaces the
+   installed code; Hermes treats a reinstall from the same source as an update.
+   Add `--yes-deps` in a script. Review any security-scan findings it prints.
+
+   ```sh
+   hermes -p PROFILE plugins install https://github.com/vice-magus-faolan/hermes-network-atlas.git --ref NEW_SHA --force
+   ```
+
+4. If a newer revision reports `schema upgrade required`, keep writers stopped
+   and run the [store upgrade](endpoint-checks.md#sharing-and-upgrades).
+5. In fresh processes, check the installed revision, the policy and the data
+   before restarting writers:
+
+   ```sh
+   hermes -p PROFILE plugins show network-atlas
+   hermes -p PROFILE network-atlas status
+   hermes -p PROFILE network-atlas query --query-json '{"limit":10}'
+   ```
+
+An older revision cannot open a store that a newer revision upgraded. After
+`upgrade-store`, roll back only by restoring the pre-upgrade backup, and only
+if nothing was written since; otherwise stay on the newer revision and keep
+both copies. Rolling back a first migration is covered in
+[convert legacy policy and storage](#convert-legacy-policy-and-storage).
 
 ## Profile-local configuration
 
@@ -95,30 +138,31 @@ Do not use the Desktop settings JSON editor or `ctx.set_config` for grant remova
 their merging writer retains omitted keys, and writing `{}` there does not clear
 existing grants.
 
-Keep the selected profile home and native configuration private (0700/0600 is
-the recommended operator boundary, not a guarantee Atlas enforces). On Linux
-with the tested stock Hermes releases, the public storage helper creates `plugin-data/` and
-`plugin-data/network-atlas/` using the process umask: 0755 under 0022, 0700 under
-0077. Even a query can create these directories without initializing a database.
-Atlas creates a new database as 0600 and resets the selected database file to
-0600 on every writable open, including an existing shared database. Loosening
-that file's mode for cross-UID sharing will be undone by the next writable open.
-This does not tighten existing storage directories or repair permissions on
-native config, WAL sidecars, backups or unselected legacy stores. A private
-database file does not make directory names, native config, exports or backups
-private. Review the actual selected home, ancestor directories, files and any
-shared target using your normal
-filesystem policy before use; do not assume installation repaired permissions.
-Same-UID processes remain trusted regardless of these mode bits.
+Keep the selected profile home and native configuration private. Modes 0700 for
+directories and 0600 for files are the recommended boundary; Atlas does not
+enforce them. With the tested stock Hermes releases on Linux, the public storage
+helper creates `plugin-data/` and `plugin-data/network-atlas/` using the process
+umask: 0755 under 0022, or 0700 under 0077. Even a query can create these
+directories, without creating a database.
 
-An absent setting or empty object grants no collection. Atlas validates returned
-values: unknown keys, invalid numbers, noncanonical or overbroad scopes refuse
-the action with exit 2 and `applied=false`, `persisted=false`. Registration remains
-available for repair/conversion. Hermes owns caching, last-known-good fallback,
-managed-worker snapshots, default initialization and refresh semantics; Atlas
-does not promise immediate revocation when the root config is unreadable or a
-worker still holds a native snapshot. Start a fresh native session after policy
-changes when needed. Stop active collectors before changing sensitive grants.
+Atlas creates a new database as 0600. It resets the selected database file to
+0600 on every writable open, including an existing shared database, so a looser
+mode set for cross-UID sharing does not last. Atlas does not tighten existing
+directories or repair permissions on native config, WAL sidecars, backups or
+unselected legacy stores. A private database file does not make directory names,
+native config, exports or backups private. Review the selected home, its parent
+directories, its files and any shared target under your normal filesystem policy
+before use. Installation does not repair permissions. Same-UID processes remain
+trusted regardless of mode bits.
+
+An absent setting or empty object grants no collection. Atlas validates the
+returned values. Unknown keys, invalid numbers, and noncanonical or overbroad
+scopes refuse the action with exit 2 and `applied=false`, `persisted=false`.
+The commands stay registered so you can repair or convert. Hermes loads, caches
+and refreshes the policy, including any last-known-good fallback and the snapshot
+a running worker holds. Revocation therefore takes effect when Hermes delivers
+the new policy, not necessarily at once. Start a fresh session after policy
+changes when needed, and stop active collectors before changing sensitive grants.
 
 The following is the shape of the `policy` value (shown as YAML for readability),
 not a standalone file. It enables passive collection only. Replace
@@ -217,11 +261,11 @@ and any absolute `store.shared_sqlite_path`; it does not rebind that path to the
 clone's home. Conversion and the binding-only stop both write such an explicit
 path, even for a default profile's local store. A later `--clone` of that stopped
 profile therefore shares the parent's database too, although its policy has no
-collection grants. A clone retaining an absolute binding reads AND writes the
-source's database, not an independent copy. In contrast, a config-only clone with no explicit store
-binding starts with its own empty default store; it does not copy local history.
-This behavior is exercised with the real native clone and public Atlas actions,
-not inferred only from the copied config.
+collection grants. A clone that keeps an absolute binding reads and writes the
+source's database; it is not an independent copy. A config-only clone with no
+explicit store binding starts with its own empty default store and does not copy
+local history. The tests exercise this with the real native clone and public
+Atlas actions.
 
 Before running collection or making inventory changes in a clone, run
 `hermes -p CLONE network-atlas status`. Its `database_binding` contains the selected
@@ -261,31 +305,26 @@ populated history between owners is not provided by this clone procedure.
 
 ### Convert legacy policy and storage
 
-Use this procedure for an independently confirmed **first migration**, including
-a never-converted profile being reinstalled, not recovery of an already-converted
-profile after stop, removal or reinstall. If conversion already occurred, keep
-workers stopped and follow [retained-data recovery](#re-enable-or-reinstall-with-retained-data)
-with its verified existing selected store. If that history is uncertain, stop and
-inspect private records/backups before choosing either route.
-A missing binding does not establish first use: retained legacy settings may
-contain revoked grants. Conversion refuses before copying a database or writing
-settings unless you pass `--accept-legacy-policy` or native policy already equals
-the complete conversion result. Inspect the entire legacy config privately before
-accepting it; the flag explicitly authorizes importing **all** its settings and
-grants, including any previously revoked ones. It is not a recovery flag or a
-detector of historical revocation. Atlas has no record that can distinguish a
-first migration from lost settings or an interrupted settings commit.
+Use this procedure only for a **first migration**, chosen in
+[before you enable](#before-you-enable). It is not recovery for a profile that
+was already converted.
+Retained legacy settings may contain grants you later revoked. Conversion
+therefore refuses before copying a database or writing settings unless you pass
+`--accept-legacy-policy`, or native policy already equals the complete conversion
+result. Inspect the entire legacy config privately before accepting it: the flag
+imports **all** its settings and grants, including any you revoked. It is not a
+recovery flag. Atlas has no record that can tell a first migration from lost
+settings or an interrupted settings commit.
 
-Upgrading source does not move data. If `network-atlas/atlas.sqlite3` exists and
-no native store binding was chosen, normal actions refuse with missing-binding guidance
-instead of silently showing a new empty inventory. An absent explicit selection also
-refuses when it resolves to the native managed conversion destination or the legacy
-policy's selected shared store. Deliberately choosing a distinct new store remains
-supported; that selects empty history, not recovery. A missing managed destination
-can mean either first migration or deleted converted data; an existing destination
-can be an unrelated empty store or an interrupted copy. Neither proves conversion
-history. Legacy `network-atlas/config.yaml` is bounded to 64 KiB; normal actions may
-inspect its selected path for this refusal, but never use its grants as runtime policy.
+If you upgrade without converting and the old `network-atlas/atlas.sqlite3`
+still exists, Atlas refuses to run and tells you to convert. You can point
+`store.shared_sqlite_path` at a new file instead, but that starts an empty
+inventory. Atlas also refuses an explicit binding to a missing file when that
+path is the managed conversion destination or the legacy policy's shared store.
+Neither a missing
+nor an existing destination proves whether conversion happened. Normal actions
+may read the legacy `network-atlas/config.yaml` (at most 64 KiB) to decide on
+this refusal, but never use its grants as runtime policy.
 
 1. Stop every Atlas writer, including sessions/gateways using the old version and
    other profiles writing the same store. Keep writers stopped and do not edit
@@ -366,17 +405,18 @@ Do not replay conversion after upgrading the destination: its schema now differs
 from the original, so the exact-copy retry correctly refuses. See
 [shared-store upgrade procedure](endpoint-checks.md#sharing-and-upgrades).
 
-`--writers-stopped` attests that you stopped writers; it is not a process detector.
-`--accept-legacy-policy` accepts legacy settings before effects; it does not
-override conflicting native policy or stores. Originals
-are retained, not renamed/deleted. Existing nonempty native settings and an existing
-destination must match the conversion exactly; divergent stores/settings refuse
-without overwrite or merge. The converter compares complete logical history and
-checks for other-connection source commits from before the initial comparison
-through a final check immediately before publication (or reuse of an equal copy).
-Detected changes refuse conversion. This check is not a write lock: a commit after
-it can still race publication and the separate native settings write. Keep all
-writers stopped and settings unchanged through completion; this is not live migration.
+`--writers-stopped` attests that you stopped writers; Atlas does not detect
+processes. `--accept-legacy-policy` accepts the legacy settings before any
+effect, but does not override conflicting native policy or stores. Originals are
+kept in place, never renamed or deleted. Existing nonempty native settings and an
+existing destination must match the conversion exactly. Divergent stores or
+settings refuse without overwrite or merge. The converter compares the complete
+logical history and watches for commits to the source from other connections,
+up to a final check just before it publishes the copy (or reuses an equal one).
+A detected change refuses conversion. This check is not a write lock: a commit
+after it can still race publication and the separate native settings write.
+Keep all writers stopped and settings unchanged until conversion completes.
+Conversion is not a live migration.
 
 A catchable failure before publication removes the converter's own temporary
 copy. SIGKILL, a process crash or power loss can bypass cleanup and leave private
@@ -394,10 +434,21 @@ and is not permission to delete or promote it.
 Do not resume old and new writers together. Once native history changes, replaying
 the converter against old originals correctly conflicts. Preserve both stores and
 repair the selected binding deliberately; never delete history to force a retry.
-To roll back before any new writes, select the previous plugin revision and retained
-legacy policy/store. After new writes, preserve both histories for operator recovery;
-the converter does not merge them. Actual production conversion and backup are
-explicit operator effects, not part of installation, registration or query.
+Conversion and backup are explicit operator actions, never part of installation,
+registration or a query.
+
+To roll back a first migration before anything new is written:
+
+1. Keep every writer stopped.
+2. Reinstall the previous revision with
+   `hermes -p PROFILE plugins install https://github.com/vice-magus-faolan/hermes-network-atlas.git --ref OLD_SHA --force`.
+3. Use the retained legacy policy and store with that revision. Conversion left
+   `network-atlas/config.yaml` and `network-atlas/atlas.sqlite3` in place; keep
+   the converted copy too, for comparison.
+4. Read back status and inventory in fresh processes before restarting writers.
+
+After new writes, do not roll back: preserve both histories for operator
+recovery. The converter does not merge them.
 
 ## Read existing knowledge
 
@@ -439,14 +490,16 @@ object based on the same stored snapshot and current profile policy:
   with exact `total_count` and `omitted_count`. The complete status still obeys
   `output_bytes`; insufficient space refuses instead of silently hiding detail.
 - `historical_unresolved_applications` counts saved applications reporting
-  unresolved identity/topology, not currently unresolved devices. Follow
+  unresolved identity or topology, not currently unresolved devices. With a
+  shared store it counts every profile's applications, while
+  `local_collection_state` beside it covers only this profile. Follow
   `evidence_query` for address identity lineage; use `view=topology` for SSH routes
   and next-hop reasons.
 - `devices_without_relationships` counts devices with no supported relationships.
   Maps retain those nodes; missing links mean unknown topology, not disconnection.
 
-Native status replaces the former unconditional `collection_available` and
-`ssh_transport_available` booleans with `availability`. Its `executable_presence`
+Status `availability` reports, for each collection method, whether the local
+executable it needs is present. Its `executable_presence`
 checks whether executable `ip`, `nmap` and `ssh` files can be found on the current
 PATH, without running them. `methods` reports `missing_executable` or `unverified`:
 passive collection requires `ip`, legacy ping requires `nmap`, and SSH inspection
@@ -464,9 +517,11 @@ advice; an `allow_public` grant cannot enable them. Even an eligible method rema
 subject to destination exclusions and resource bounds when explicitly invoked.
 
 No collection grants means no collection choices, not permission to invent an alias,
-change policy or run a custom scanner. An empty query/map does not trigger collection;
-use status to distinguish unapplied evidence from a genuinely empty store. IP-only
-responses and TCP/UDP endpoint evidence remain separate from canonical device identity.
+change policy or run a custom scanner. An empty query or map does not trigger
+collection. Use status to tell unapplied evidence from a genuinely empty store,
+and see [if the map is empty](../README.md#if-the-map-is-empty) for where devices
+come from. IP-only responses and TCP/UDP endpoint evidence remain separate from
+canonical device identity.
 
 To filter devices and inspect their provenance, use returned stable IDs:
 
@@ -610,24 +665,14 @@ permission; there is no raw-socket fallback, privilege change or automatic insta
 Unavailable ICMP does not erase valid TCP evidence. See
 [LAN collection](local-discovery.md) and [host-discovery limits](host-discovery-policy.md).
 
-- Local subprocesses use fixed argv without a shell. Time and output limits terminate
-  and reap owned local process groups.
-- TCP connects can consume slots, generate logs and cause kernel retransmissions
-  without application traffic. Port 4403 is refused because contention can affect
-  radio clients; other sensitive endpoints can still be affected. Checks send no
-  application payloads or banner requests and make no service or version claims.
-- UDP sends exactly one empty unicast datagram per selected tuple; this can cause
-  logs, processing, firewall state or ICMP. No broadcast/multicast or application
-  handshake is sent. See [UDP semantics and limits](endpoint-checks.md#udp-method-and-limits).
-- SSH uses existing aliases, keys, known_hosts and remote Linux utilities. It
-  requires BatchMode and strict host keys, with no sudo, PTY, forwarding,
-  LocalCommand or multiplex reuse. Unknown or changed keys fail closed; do not
-  auto-accept them. Missing commands produce failures, not weaker SSH options.
-- SSH config (including ProxyJump, ProxyCommand and Match exec), installed
-  executables, native plugins and same-UID code are trusted, not sandboxed.
-  Local cancellation cannot guarantee termination of every remote descendant.
-  See [SSH transport and trust](authorized-ssh-inspection.md) and
-  [security boundaries](../SECURITY.md).
+Collection has effects on the network and trusts local SSH configuration.
+TCP connects can consume connection slots and generate logs, UDP checks send one
+empty datagram per selected port, and ProxyJump, ProxyCommand or Match exec in
+your SSH config can run local commands. TCP port 4403 and UDP ports 7, 19 and
+4403 are always refused. Read [security boundaries](../SECURITY.md) before
+enabling active, endpoint or SSH collection; it lists every effect and trust
+assumption. For SSH options and probes see
+[SSH transport and trust](authorized-ssh-inspection.md).
 
 ## Operator assertions and exports — explicit writes
 
@@ -813,7 +858,7 @@ a replacement for SQLite history. Never copy only the main file of an active
 WAL database, discard a WAL to make a store open, or overwrite a good backup after
 a failed attempt.
 
-### Disable or uninstall — network required
+### Disable or uninstall
 
 After the offline stop and backup, choose one native operation:
 
@@ -824,12 +869,14 @@ hermes -p PROFILE plugins remove network-atlas
 hermes -p PROFILE plugins list
 ```
 
-In the tested stock releases, disable marks Atlas disabled in the selected profile
-but retains its settings, including the database binding. Remove deletes the
-installed plugin code and its config entry, including that binding. Neither
-erases inventory or exports. Remove is exercised on every CI pin; disable was
-checked on v0.21.7 and v0.22.5, and stock `cmd_disable` is identical in v1.0.7.
-After disable, privately inspect the actual native config:
+In every tested Hermes release, from 0.21.7 through 1.0.7, disable keeps the
+Atlas settings, including the database binding. Remove deletes the installed
+plugin code and its config entry, including that binding. Neither erases
+inventory or exports. Disable can need network access, because Hermes resolves
+the remaining plugins' dependencies when it changes the selection. Remove only
+deletes the code and rewrites the config; CI runs it offline on every pin.
+Neither is the offline stop: use the [replacing-policy stop](#stop-collection-offline)
+first. After disable, privately inspect the actual native config:
 
 ```sh
 hermes -p PROFILE config get plugins.entries.network-atlas.settings.policy
@@ -843,16 +890,8 @@ absent; inspect the saved native file if the config command reports a missing ke
 Before any enable or reinstall, follow the retained-data procedure below, or
 complete an intentional empty reset first. Restoring an old entry restores grants.
 
-The maintainer's [issue #34 UAT](https://github.com/vice-magus-faolan/hermes-network-atlas/issues/34)
-reported running disable/remove with Hermes still running, retained data/exports,
-and old inventory on reinstall. Its claim that disable removed the policy is not
-supported by either release's source; do not rely on it. This source inspection is
-not a new online lifecycle trial. Treat lifecycle changes as online operations:
-disable's dependency/environment resync can reach PyPI; the reported
-offline disable failed with a traceback. Remove clears code/config without that
-resync; it still is not the offline stop procedure.
-Use the replacing-policy stop above while offline, not repeated uninstall attempts.
-After any failure, inspect actual native selection/config and retained files.
+While offline, use the replacing-policy stop, not repeated disable attempts.
+After any failure, inspect the actual native selection, config and retained files.
 Follow native session/restart hints; a successful command is not proof that an
 old loaded session or in-flight operation has stopped. No live restart is implied.
 
@@ -894,9 +933,8 @@ and no network or SSH grants in that readback.
 **Do not reconvert, accept legacy policy import, or restore the old full-grant
 config**: those can bring back revoked grants. If already enabled with a missing
 binding, keep workers stopped and apply this same replacing config command, not
-conversion. Current conversion refuses an unaccepted policy import before database
-copy/settings writes; older revisions may still suggest unconditional conversion
-and restore grants silently. Neither behavior makes conversion a recovery procedure.
+conversion. Don't run `convert-legacy` from a revision older than
+`--accept-legacy-policy`. Older revisions convert without asking.
 
 Only after verifying the binding-only policy, enable and read back in fresh
 processes:
@@ -1001,18 +1039,20 @@ resume a saved batch after repairing the reported category, rather than rescanni
   Correct the reported keys, types or noncanonical scopes. Read-only queries need
   no collection grants. Output refusal means the response exceeds `limits`;
   request a smaller page or restore sufficient limits within the hard ceilings.
-- No devices: read `unresolved` and `endpoints` history before concluding no
-  evidence exists. Query and map never trigger a refresh as recovery.
+- No devices: devices come only from universal MACs, operator `create` and
+  reconciled SSH inspection. Read `unresolved` and `endpoints` history before
+  concluding no evidence exists; see [if the map is empty](../README.md#if-the-map-is-empty).
+  Query and map never trigger a refresh as recovery.
 - Incomplete collection: inspect per-method diagnostics and whole-batch coverage.
   Timeouts leave reachability unknown; unavailable ICMP can reflect existing OS
   permissions. Reduce the configured scope or enabled methods if work cannot fit
   the budget. Endpoint recovery uses its stored ID rather than another scan.
 - Store or version failure: preserve the database and use a compatible Atlas version;
-  make a consistent backup before changing versions. Ordinary writes to schema
-  1..5 refuse before collection; reads remain available without migration. The
-  explicit local `upgrade-store --writers-stopped` command upgrades to 6 transactionally.
-  Older binaries cannot read/write schema 6, even though its indexes are additive.
-  See [upgrade compatibility](endpoint-checks.md#sharing-and-upgrades).
+  make a consistent backup before changing versions. Reads work on any store from
+  schema 1 to 6. Writes, including collection, need schema 6 and refuse before
+  collection on schema 1 to 5. The explicit local `upgrade-store --writers-stopped`
+  command upgrades to 6 in one transaction. Older revisions cannot open a schema 6
+  store. See [upgrade compatibility](endpoint-checks.md#sharing-and-upgrades).
 
 Older readers may also reject additive configuration keys or `not_started` probe
 outcomes. Update shared-store readers before using new features; historical

@@ -9,8 +9,12 @@ Illustrative receipt for a two-address, two-port check:
  "state_counts":{"open":2,"closed":2,"no_response":0,"unavailable":0,"not_started":0}}
 ```
 
-`persisted` means the immutable batch is saved; `applied`/`projected` mean its
-endpoint rows committed; `queryable` means fresh readback verified the batch.
+| Field | Meaning |
+| --- | --- |
+| `persisted` | The immutable batch is saved |
+| `applied`, `projected` | Its endpoint rows are committed; the two are always reported together |
+| `queryable` | A fresh readback verified the batch |
+
 Collection completion is separate: failed checks can still be saved and queried.
 These are historical transport outcomes, not service identification or device identity.
 
@@ -267,8 +271,9 @@ are **90 seconds for continuation versus 115 seconds for a full check**, measure
 from operation start. Validation and reservation consume part of that same window;
 these are not promises of that much socket time or complete coverage.
 
-An admitted run reuses its request-local validated ancestry for its exact reserved child's
-save/projection; cold recovery independently validates history. Per-batch reads
+A continuation run validates the batch history once and reuses that result when
+it saves the new batch. A later recovery run validates the history again from
+the database. Per-batch reads
 and retained probe objects are bounded, with a separate structural limit of 4096
 batches (including the root). That structural limit is not an execution-time
 guarantee: large retained or zero-progress histories can exhaust the time budget
@@ -333,15 +338,11 @@ No config or permissions are copied. A profile using another store sees nothing
 from the shared file. Same-UID/native code remains trusted; SQLite is not an OS
 security boundary.
 
-Store schema 2 adds the endpoint projection; schema 3 adds immutable continuation
-reservations; schema 4 widens endpoint projection constraints to TCP/UDP; schema 5
-indexes both relationship device endpoints without changing rows. Schema 6 adds
-a batch index for original and canonical-copy observations, without changing rows.
-Ordinary writable opens refuse schema 1..5; new empty stores initialize at schema 6.
-Schema 5 deliberately makes these additive indexes an explicit transactional
-operator upgrade rather than silent DDL during an ordinary schema-4 open.
-Schema 6 follows the same explicit-upgrade rule for existing schema-5 stores.
-Reads do not migrate, and collection checks the schema before network effects.
+The [schema history](atlas-core.md#schema-history) lists what each store schema
+adds. Reads work on any store from schema 1 to 6, and do not migrate. Writes need
+schema 6, and collection checks the schema before network effects. New empty
+stores start at schema 6. Even additive indexes are applied by an explicit
+transactional operator upgrade, never as silent DDL during an ordinary open.
 Only the deliberate local operator command upgrades an existing selected store:
 
 ```sh

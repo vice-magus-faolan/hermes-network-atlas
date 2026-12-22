@@ -26,9 +26,9 @@ Only `view`, optional `address`, optional `batch_id`, `summary`, `limit`, and
 - `summary`: boolean, default false. True requires one exact `batch_id` and offset
   zero; it returns compact current diagnostics instead of an evidence page.
   The optional address filter still intersects. See below for counts and bounds.
-- `batch_id` is also supported by the separate endpoint view, not
-  devices/status/history. Other inventory/history filters are rejected on this
-  view. No SQL, paths, commands, source, policy or grants inputs.
+- `batch_id` also works in the endpoints and topology views. The devices, status
+  and history views reject it. Other inventory and history filters are rejected
+  on this view. There are no SQL, path, command, source, policy or grant inputs.
 
 Ordering is `observed_at DESC, id ASC`; immutable unique IDs break timestamp ties.
 Fetch limit+1 before shaping results, return at most limit, and set `has_more`
@@ -204,8 +204,9 @@ rewritten or repaired by reading it.
 One operation_timeout_seconds budget covers the read, with SQLite progress
 interruption during long statements, bounded busy waits, Python phase checks and
 snapshot cleanup on failure. No unbounded receipt or lineage walk is exposed.
-No new schema/version/index/migration, hidden reconcile, policy edit, audit event,
-collection, export or access grant occurs. Existing schema-v1 files work unchanged.
+Reading never reconciles, edits policy, writes an audit event, collects, exports
+or grants access. Reading unresolved evidence works on any store from schema 1
+to 6. Collection needs schema 6.
 
 Shared-store foreign-profile observations remain visible, labeled by their batch's
 origin and `local_policy_context=false`. They do not become the reader's last
@@ -216,9 +217,14 @@ and trusted local SQLite producers remain outside an OS isolation guarantee.
 
 ## Zero devices does not mean zero evidence
 
-After MAC-less ping responses, exact reconciliation can legitimately report no
-new canonical devices and positive unresolved evidence. Ask for evidence, not
-invented owners/names/types/links or access:
+Devices come only from universal MACs, operator `create` and reconciled SSH
+inspection. Passive neighbors with randomized or locally administered MACs and
+MAC-less ping responses stay here instead, with `identity_reason`
+`no_unique_stable_interface` once reconciled. TCP/UDP endpoint results are kept
+separately in the endpoints view and never create devices. Reconciliation can therefore
+legitimately report no new canonical devices alongside positive unresolved
+evidence; see [where devices come from](../README.md#where-devices-come-from).
+Ask for evidence, not invented owners, names, types, links or access:
 
     hermes network-atlas query --query-json '{"view":"unresolved","limit":10}'
     hermes network-atlas query --query-json '{"view":"unresolved","address":"192.0.2.10","limit":10}'

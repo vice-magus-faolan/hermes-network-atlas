@@ -106,22 +106,21 @@ capped at C=limits.concurrent_probes (1..4):
     nmap -sn -n -PS80,443 -v --host-timeout <configured-seconds>s --max-parallelism <C> --max-rate <8*C> -oX - [--exclude <code-derived-exclusions>] <code-derived-chunk-CIDR>
 
 Targets and optional comma-separated exclusions are derived only from the validated
-selected CIDR, never caller strings or routes. All-excluded chunks launch no child.
-Aggregate process concurrency is 1; aggregate internal outstanding
-probe concurrency is 1*C<=4, not four children each running four probes. The
-additional code-owned rate cap is 8*C<=32 packets/second per Nmap invocation;
-serial execution prevents rate multiplication across simultaneous children.
-Nmap documents this as an average sending-rate cap, not an instantaneous wire-
-packet/OS sandbox guarantee (it may catch up after delays); kernel ARP and trusted
-executables remain outside such a guarantee. No --min-rate or timing template
-forces traffic. Lowering C lowers both internal parallelism and this extra cap.
---max-hostgroup is intentionally absent: Nmap documents it as ineffective for -sn.
+selected CIDR, never from caller strings or routes. A chunk whose addresses are
+all excluded launches no child. Only one Nmap process runs at a time, so at most
+C probes are outstanding in total (C is at most 4), not four children with four
+probes each. Each Nmap run is also capped at 8*C packets per second (at most 32),
+and because runs are serial the caps never add up. Nmap documents this as an
+average sending rate, not an instantaneous limit: it may catch up after delays.
+Kernel ARP and trusted executables are outside that limit. No `--min-rate` or
+timing template forces traffic. Lowering C lowers both the parallelism and the
+rate cap. `--max-hostgroup` is deliberately absent, because Nmap documents it as
+ineffective for `-sn`.
 
 The whole chunk is externally bounded by min(command_timeout_seconds,
 host_timeout_seconds, remaining transport budget), default at most 10 seconds.
 Thus host-discovery internals cannot outlive the existing per-host wall ceiling;
---host-timeout is also retained, not relied on as the sole bound. No timeout,
-privilege, supported subnet size or existing resource ceiling was increased.
+--host-timeout is also retained, not relied on as the sole bound.
 There is no shell, elevation, arbitrary port range,
 script, service/OS scan, UDP probe, target file or automatic installation.
 -PS80,443 explicitly overrides Nmap's default discovery probe set: these fixed
@@ -158,11 +157,10 @@ that an existing owner of a responding IP is the same device, or import stale
 neighbor MACs to manufacture certainty. An IP response can prevent a false
 absence report but cannot refresh an unidentified owner's last_seen.
 
-Defaults/hard ceilings stay in validated Limits: 15 seconds per command,
-10 seconds per active host, 120 seconds per operation, 4 concurrent probes,
-1 MiB combined stdout/stderr per command, 4096 observations/probe outcomes per
-batch, and lowerable input/response/query/busy limits. Whole-operation monotonic
-time is shared across all children; queued work cannot spawn after expiry.
+The default and hard ceilings are listed once, in
+[collection grants and limits](operator-guide.md#collection-grants-and-limits).
+Whole-operation monotonic time is shared across all children; queued work cannot
+spawn after expiry.
 Collection reserves a bounded slice for SQLite finalization, lowers busy waits
 to the remaining budget, and checks the deadline before commit. Parsing and
 aggregate observation overflow fail probes; overflow disqualifies exact coverage.
@@ -287,9 +285,8 @@ immediate staleness or deletion and says nothing about unrelated scopes.
 Freshness uses an injectable UTC clock and stale_after_days (default 14).
 Never-seen operator/cached records stay known; previously seen records become
 stale only after the age threshold. Query/map compute age read-only. Explicit
-reconciliation persists freshness transitions as audit events (no schema
-migration is needed); reappearance advances clocks/status, but never reverses
-operator retirement. Natural age transitions can be recorded even when a failed
+reconciliation persists freshness transitions as audit events. Reappearance
+advances clocks and status, but never reverses operator retirement. Natural age transitions can be recorded even when a failed
 batch provides no new sightings; failure itself is not evidence of absence.
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for isolated behavioral tests and

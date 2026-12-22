@@ -47,9 +47,8 @@ docker build --build-arg HERMES_REF=v0.21.7 \
 ```
 
 Each pin builds a multi-gigabyte image; check free Docker space first and remove your own test
-tags afterwards. Releases between and after these pins are admitted by the
-manifest (no upper bound) but not individually verified; an untested release is
-a support gap, not a demonstrated failure. Package metadata can lag the tag
+tags afterwards. The supported range is stated once, in the
+[README](README.md#requirements-and-installation). Package metadata can lag the tag
 (v1.0.7's `pyproject.toml` says 1.0.6), so identity is checked from the selected
 CLI's own report and its source commit, not from package metadata.
 
@@ -64,9 +63,12 @@ Settings live in `ruff.toml`, separate from Python packaging metadata so the
 lint configuration does not affect Hermes plugin dependency resolution.
 This is a lint check, not a required formatter pass.
 
-The Docker entrypoint also enforces C901 at 15 for native settings, CLI,
-handlers, converter, endpoint collection/storage, topology, queries and
-reconciliation. CI also reports soft-10 findings; diagnostics are not exact scores.
+The Docker entrypoint (`CMD` in `docker/validation.Dockerfile`) also enforces
+C901 at 15 for these files: `__init__.py`, `config.py`, `commands.py`,
+`tools.py`, `conversion.py`, `endpoints.py`, `endpoint_continuation.py`,
+`host_schedule.py`, `batches.py`, `storage.py`, `topology.py`, `query.py` and
+`reconcile.py`. CI also reports findings above 10 for the same files without failing; the
+diagnostics are not exact scores.
 
 Prefer simple standard-library Python, small typed boundaries, and focused
 Conventional Commits. Explain non-obvious intent and failure behavior. Avoid
