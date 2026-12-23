@@ -74,18 +74,59 @@ To upgrade to NEW_SHA, or roll back to OLD_SHA:
 
 1. Stop every Atlas writer: sessions, gateways and other profiles that write
    the same store.
-2. Make a private consistent backup of the selected database, as in
-   [back up retained data](#back-up-retained-data-before-removal-or-reset).
+2. Back up the selected database before you change any code. Ask the installed
+   revision which file it uses:
+
+   ```sh
+   hermes -p PROFILE network-atlas status
+   ```
+
+   Copy the exact `database_binding.database_path` into ATLAS_DB. Set BACKUP to a
+   private directory that does not exist yet, outside the profile:
+
+   ```sh
+   ATLAS_DB=/absolute/path/from/database_path
+   BACKUP=/absolute/private/atlas-backup-UNIQUE
+   umask 077
+   test -f "$ATLAS_DB" && mkdir "$BACKUP"
+   ```
+
+   If that succeeds, run the SQLite backup script from
+   [back up retained data](#back-up-retained-data-before-removal-or-reset) in the
+   same shell. It writes `$BACKUP/atlas.sqlite3`. This step does not change the
+   policy. Stop here if any command fails.
+
+   - If status fails or has no `database_binding`, do not guess the path. A
+     profile that still uses the legacy `network-atlas/atlas.sqlite3` and was
+     never converted follows [first migration](#convert-legacy-policy-and-storage)
+     instead of these steps. Otherwise establish ATLAS_DB with
+     [recover the selected binding](#recover-the-selected-binding).
+   - If the file does not exist and this profile never stored anything, there is
+     nothing to back up, and you skip step 4. If you expected history, stop.
 3. Install the chosen commit over the current one. `--force` replaces the
    installed code; Hermes treats a reinstall from the same source as an update.
    Add `--yes-deps` in a script. Review any security-scan findings it prints.
+   For a rollback, use OLD_SHA here.
 
    ```sh
    hermes -p PROFILE plugins install https://github.com/vice-magus-faolan/hermes-network-atlas.git --ref NEW_SHA --force
    ```
 
-4. If a newer revision reports `schema upgrade required`, keep writers stopped
-   and run the [store upgrade](endpoint-checks.md#sharing-and-upgrades).
+4. On every upgrade to a newer revision, keep writers stopped and run the
+   [store upgrade](endpoint-checks.md#sharing-and-upgrades) in a fresh process:
+
+   ```sh
+   hermes -p PROFILE network-atlas upgrade-store --writers-stopped
+   ```
+
+   Do not wait for a warning: `status` and `query` read schema 1 to 5 stores
+   without reporting that writes need an upgrade. Repeating the command on a
+   current store is harmless. Continue only if it returns `"upgraded": true`. If
+   it returns an `error`, keep writers stopped, fix the reported cause and run it
+   again. If other profiles share this database, install a compatible revision
+   in each of them before their writers restart.
+
+   Skip this step when you roll back: `upgrade-store` cannot downgrade a store.
 5. In fresh processes, check the installed revision, the policy and the data
    before restarting writers:
 
@@ -95,10 +136,19 @@ To upgrade to NEW_SHA, or roll back to OLD_SHA:
    hermes -p PROFILE network-atlas query --query-json '{"limit":10}'
    ```
 
-An older revision cannot open a store that a newer revision upgraded. After
-`upgrade-store`, roll back only by restoring the pre-upgrade backup, and only
-if nothing was written since; otherwise stay on the newer revision and keep
-both copies. Rolling back a first migration is covered in
+An older revision cannot open a store whose schema is newer than it supports.
+If `upgrade-store` raised the schema, roll back only by restoring the pre-upgrade
+backup, and only if nothing was written since; otherwise stay on the newer
+revision and keep both copies. To see whether it did, set BACKUP to the directory
+of the pre-upgrade backup, not one made for the rollback, and compare its schema
+with the `schema_version` that `upgrade-store` returned:
+
+```sh
+python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$BACKUP/atlas.sqlite3"
+```
+
+If the numbers match, the schema did not change and does not block a rollback to
+the revision you upgraded from. Rolling back a first migration is covered in
 [convert legacy policy and storage](#convert-legacy-policy-and-storage).
 
 ## Profile-local configuration

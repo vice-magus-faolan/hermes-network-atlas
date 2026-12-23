@@ -271,8 +271,12 @@ are **90 seconds for continuation versus 115 seconds for a full check**, measure
 from operation start. Validation and reservation consume part of that same window;
 these are not promises of that much socket time or complete coverage.
 
-A continuation run validates the batch history once and reuses that result when
-it saves the new batch. A later recovery run validates the history again from
+A continuation run normally validates the batch history once and reuses that
+result when it saves the new batch. If another process commits to the store after
+that validation starts, Atlas validates the history again under the reservation
+lock, before it reserves a successor or contacts anything. Both passes share the
+original operation deadline, so a second pass can cause the validation-budget
+refusal described above. A later recovery run validates the history again from
 the database. Per-batch reads
 and retained probe objects are bounded, with a separate structural limit of 4096
 batches (including the root). That structural limit is not an execution-time

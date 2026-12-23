@@ -119,11 +119,15 @@ Atlas creates a device only from evidence that identifies it:
 
 - **A universal MAC address.** A manufacturer-assigned (universally
   administered) unicast MAC has 0, 4, 8 or C as the second hex digit, as in
-  `00:11:22:33:44:55` or `a4:5e:60:00:00:01`. Reconciliation turns each new one
-  into a device and interface.
+  `00:11:22:33:44:55` or `a4:5e:60:00:00:01`. A new one seen on the
+  network becomes a device with one interface. New ones on the collecting host
+  itself become interfaces of one device. A duplicated MAC, for example one shared
+  by a bridge and its port, can stay unresolved.
 - **An operator assertion.** The local `create` command records a device you know.
-- **An authorized SSH inspection.** An inspected alias becomes a device when its
-  batch is reconciled; see the next section.
+- **An authorized SSH inspection.** Reconciling the batch creates a device for an
+  alias Atlas does not know yet, if at least one probe succeeded. If every probe
+  failed, no device is created. See
+  [machine inventory](#machine-inventory-from-an-authorized-ssh-alias).
 
 Phones and laptops using private (randomized) Wi-Fi addresses, Docker
 containers and some virtual machines use locally administered MACs: the second

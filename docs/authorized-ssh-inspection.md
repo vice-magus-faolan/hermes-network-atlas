@@ -9,7 +9,8 @@ and profile selection.
 `network_inspect` accepts exactly `{"target":"lab-router"}`. Target is either a
 currently configured authorized SSH alias or an exact stable atlas device ID
 with one unambiguous locally authorized alias association. Names are 1 to 64
-letters, digits, underscores or hyphens, and must start with a letter or digit.
+ASCII letters, digits, underscores or hyphens, and must start with an ASCII letter
+or digit.
 The handler enforces the schema independently of Hermes registry validation.
 There are no hostname, username, port, command, flag, option, probe, credential,
 source, permission, output path or limit arguments. Raw IPs/hostnames are not
