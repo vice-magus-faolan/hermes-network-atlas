@@ -42,7 +42,7 @@ remain. A range is still at most 256 IPv4 addresses; lists are per named network
 never global. Every invocation reloads local policy; shared evidence cannot
 transfer permission. Legacy private/link-local scopes retain exactly the existing
 Nmap TCP 80/443 request with no implicit ICMP or extra ports; other legacy scopes
-now require explicit public opt-in before active collection. Old
+require explicit public opt-in before active collection. Old
 binaries reject these additive config keys; deliberately update readers first.
 
 ## ICMP datagram sockets and capability diagnostics
@@ -106,17 +106,16 @@ checks. Exclusions or unavailable checks prevent whole-scope absence reports;
 malformed/incomplete chunks remain unknown. See
 [legacy accounting](local-discovery.md#fixed-transports-and-enforced-bounds).
 
-All methods and ports consume ONE monotonic operation deadline (<=120s), ONE
-aggregate outstanding-probe ceiling (<=4), ONE aggregate initiation-rate cap
-(<=8*C attempts/s), and shared output/result/observation bounds. Per-address
-wall time from its first attempt is <=min(host timeout, command timeout,
-remaining transport budget); no fresh host budget for each port or method.
-Capability checks, scheduling, parsing and cleanup also consume that deadline.
-Reserve persistence time using the existing collector rule; no network work
-under DB write locks. Scheduling must give later addresses opportunities rather
-than allocating the entire operation to the first method or ports; bounded
-round-robin address/method scheduling is required. No method retries beyond one
-attempt per address/port. Socket closure owns cancellation; any legacy child
+One scan shares one 120-second deadline, at most 4 open probes and at most 32
+new attempts per second at the defaults (8 per second per allowed open probe).
+Output, result and observation bounds are shared too. Each address gets at most
+the smaller of the host and command timeouts, or the remaining budget, from its
+first attempt; ports and methods do not get fresh host budgets. Capability
+checks, scheduling, parsing and cleanup use the same deadline. Persistence time
+is reserved by the usual collector rule, and no network work happens under a
+database write lock. Addresses and methods are scheduled round-robin, so later
+addresses get a turn instead of the first method or port taking the whole
+operation. Each address and port gets one attempt, with no retries. Socket closure owns cancellation; any legacy child
 still uses the reviewed terminate/reap process-group runner. Kernel TCP/ARP
 retransmits are not a promised instantaneous wire-packet sandbox. No real-world
 /24 completion or reachability guarantee is made.
@@ -138,7 +137,7 @@ closes owned sockets and leaves explicit output_limit outcomes. TCP does no
 application write/read; Linux kernel handshake/retransmission behavior is not
 claimed under instantaneous application control.
 
-Keep schema version 1 and immutable historical batches unchanged. New method
+Batch records keep `schema_version` 1, and historical batches are immutable. Method
 probes use `icmp_<address-index>` and `tcp_<port>_<address-index>`; contributing
 positive observations live on those method probes with their own UTC times,
 `ping_response` evidence and existing unresolved address anchors. Method/port is

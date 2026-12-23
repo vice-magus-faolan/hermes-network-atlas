@@ -7,10 +7,10 @@ It is not a generic shell, vulnerability scanner, or privileged network manager.
 
 Collection is explicit and restricted to named networks, enabled methods, or SSH
 aliases in the selected profile's operator-controlled policy. Missing policy
-grants no collection. Each invocation validates the policy returned by native
-`ctx.get_config`; Hermes owns loading, caching, last-known-good fallback and
-managed-worker snapshots. A malformed returned Atlas value is refused, but an
-invalid root config does not override Hermes's native fallback behavior. Tool arguments, stored facts, past
+grants no collection. Hermes loads the policy. If `config.yaml` is invalid,
+Hermes may keep using the last policy it loaded. If the Atlas policy Hermes
+returns is malformed, Atlas refuses to collect. Atlas checks the returned policy
+on every invocation. Tool arguments, stored facts, past
 successes and shared evidence cannot grant or expand access. Query and map only
 read stored knowledge; map export is a separate explicit local write.
 

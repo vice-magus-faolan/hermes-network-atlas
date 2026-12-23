@@ -2,7 +2,7 @@
 
 Durable network knowledge for Hermes: devices, interfaces, addresses, relations,
 and historical evidence in profile-aware SQLite. Query what is already known,
-render Markdown/Mermaid maps, or explicitly collect bounded LAN, TCP/UDP endpoint,
+render Markdown or Mermaid maps, or explicitly collect bounded LAN, TCP/UDP endpoint,
 and configured SSH observations. Atlas observes and remembers; it does not
 administer infrastructure. No external database or background service is needed.
 
@@ -11,9 +11,11 @@ administer infrastructure. No external database or background service is needed.
 Requires stock Hermes **>=0.21.7** and its supported Python runtime (>=3.11).
 As of 2026-12-19, CI tests stock Hermes v0.21.7 (manifest minimum), v0.22.5,
 v0.23.6 and v1.0.7 (latest stable release checked that date) on Linux x86_64,
-each pinned to its full upstream commit. The manifest follows
-Hermes's additive plugin contract without an upper bound; releases between and
-after those pins are admitted but not individually verified.
+each pinned to its full upstream commit, so Hermes 0.23 and 1.0 are expected to
+work. The manifest follows Hermes's additive plugin contract without an upper
+bound. Releases between and after those pins are admitted but not individually
+verified. The exact pin commits are listed in
+[CONTRIBUTING.md](CONTRIBUTING.md#reproduce-verification-with-docker).
 
 Replace PROFILE with your existing profile (`default` for the default profile).
 Use the first column from `git ls-remote` below as COMMIT_SHA, or copy the full
@@ -24,24 +26,15 @@ git ls-remote https://github.com/vice-magus-faolan/hermes-network-atlas.git refs
 hermes -p PROFILE plugins install https://github.com/vice-magus-faolan/hermes-network-atlas.git --ref COMMIT_SHA --no-enable
 ```
 
-Before enabling, distinguish these cases:
+Hermes asks before it installs the `ruamel.yaml` dependency. In a script there
+is no prompt: Hermes skips the dependency and leaves the plugin unprepared. Pass
+`--yes-deps` to consent in advance. An install made with `--ref` stays at that
+commit; see [pinned installs, upgrades and rollback](docs/operator-guide.md#pinned-installs-upgrades-and-rollback).
 
-- **Never converted legacy policy/storage:** follow the deliberate
-  [first migration](docs/operator-guide.md#convert-legacy-policy-and-storage),
-  including private policy inspection and explicit acceptance. Do not bind a new
-  empty managed store in place of the retained legacy inventory.
-- **Already converted, with retained data after removal:** follow
-  [retained-data recovery](docs/operator-guide.md#re-enable-or-reinstall-with-retained-data)
-  only after verifying the actual selected database exists and contains the expected
-  IDs/history. Restore only its binding and verify no collection grants. Do not
-  reconvert or restore an old full-grant config: that can resurrect revoked grants.
-- **Uncertain history or missing selected data:** stop and inspect private
-  records/backups. A missing file/binding does not prove first use, and a successful
-  zero-device status does not prove recovery. Do not initialize a replacement.
-
-A deliberate empty reset is a separate
-[procedure](docs/operator-guide.md#intentional-clean-reset-and-readback).
-For a genuinely new installation with no retained history, continue with:
+If this profile has used Atlas before, do not enable yet. Follow
+[before you enable](docs/operator-guide.md#before-you-enable) instead, because
+retained data and legacy files each need their own procedure. For a new
+installation with no Atlas history, continue with:
 
 ```sh
 hermes -p PROFILE plugins enable network-atlas
@@ -56,24 +49,20 @@ If no gateway responds, follow the CLI's `hermes gateway restart` hint.
 ## Find policy and stored knowledge
 
 Atlas uses the selected Hermes profile home, not the repository or working
-directory. Native `plugins.entries.network-atlas.settings.policy` is operator policy;
-`plugin-data/network-atlas/atlas.sqlite3` is the new default knowledge store. The default profile home is
+directory. Native `plugins.entries.network-atlas.settings.policy` is operator policy, and
+`plugin-data/network-atlas/atlas.sqlite3` is the default knowledge store. The default profile home is
 `~/.hermes`; named profiles normally use `~/.hermes/profiles/NAME`.
 An explicit `HERMES_HOME` can override the home. See
 [profile-local configuration](docs/operator-guide.md#profile-local-configuration)
 before editing anything. Profiles can share a database; each keeps its own policy.
 
-Keep the profile and its native config private. Missing settings grant nothing;
-Atlas validates the policy returned by Hermes. Hermes owns settings caching,
-fallback and worker snapshots. Users migrating legacy data for the first time must explicitly
-[convert legacy policy and storage](docs/operator-guide.md#convert-legacy-policy-and-storage)
-before using the new default; registration and reads never move a database.
-An already-converted profile with a forgotten binding needs the retained-data
-recovery above, not conversion; uncertainty is a reason to stop and inspect.
+Keep the profile and its native config private. Missing settings grant nothing.
+Hermes loads and caches the policy. Atlas checks the policy Hermes returns on
+every call. Installing, enabling and reading never move your database.
 
 To stop collection offline, uninstall, or deliberately start with empty history,
 follow [stop, uninstall and clean reset](docs/operator-guide.md#stop-uninstall-and-clean-reset).
-Disable/remove retain the database and exports; reinstall can reuse old inventory.
+Disable and remove keep the database and exports, so a reinstall can reuse old inventory.
 
 ## Read existing inventory — no scan
 
@@ -90,13 +79,14 @@ read the same knowledge. Model-tool examples are listed below.
 Query and map do not collect, schedule, initialize, or migrate the atlas. Map export
 is a separate opt-in write. Empty inventory is not proof that no devices exist.
 Status includes bounded `guidance`: eligible unapplied batches, currently authorized
-inspection/discovery choices, historical unresolved identity and missing relationships.
+inspection and discovery choices, historical unresolved identity and missing relationships.
 These are suggestions, never automatic collection or permission changes. See the
 [status guidance fields](docs/operator-guide.md#status-guidance).
 
 Read provenance and timestamps before interpreting results: operator assertions,
-direct observations, and explained inference remain distinct. Stale is age-based;
-unknown, partial, failed, or no-response evidence never means offline or deleted.
+direct observations, and explained inference remain distinct. A record is stale
+when it is older than `retention.stale_after_days`. Atlas never marks a device
+offline or deletes it because a check failed, timed out or got no reply.
 Even fresh historical evidence does not prove reachability now. Device identity
 is not inferred from an IP or hostname alone; unknown topology stays unknown.
 See the [read-only workflow](docs/operator-guide.md#read-existing-knowledge) for
@@ -118,9 +108,62 @@ hermes -p PROFILE network-atlas reconcile --batch-id BATCH_ID
 hermes -p PROFILE network-atlas map --format markdown
 ```
 
-Replace BATCH_ID with the returned `batch_id`. Discovery stores evidence;
-reconciliation applies it to inventory. Neighbor caches can be empty or partial,
-not a complete LAN census.
+Replace BATCH_ID with the returned `batch_id`. Discovery stores evidence, and
+reconciliation applies it to inventory. Passive collection reads this host's
+interfaces and its neighbor cache, which can be empty or partial. It is not a
+complete LAN census.
+
+### Where devices come from
+
+Atlas creates a device only from evidence that identifies it:
+
+- **A universal MAC address.** A manufacturer-assigned (universally
+  administered) unicast MAC has 0, 4, 8 or C as the second hex digit, as in
+  `00:11:22:33:44:55` or `a4:5e:60:00:00:01`. A new one seen on the
+  network becomes a device with one interface. New ones on the collecting host
+  itself become interfaces of one device. A duplicated MAC, for example one shared
+  by a bridge and its port, can stay unresolved.
+- **An operator assertion.** The local `create` command records a device you know.
+- **An authorized SSH inspection.** Reconciling the batch creates a device for an
+  alias Atlas does not know yet, if at least one probe succeeded. If every probe
+  failed, no device is created. See
+  [machine inventory](#machine-inventory-from-an-authorized-ssh-alias).
+
+Phones and laptops using private (randomized) Wi-Fi addresses, Docker
+containers and some virtual machines use locally administered MACs: the second
+hex digit is 2, 6, A or E, as in `02:42:ac:11:00:02` or `da:a1:19:00:00:01`.
+These are not stable identities, so Atlas keeps their evidence as unresolved
+instead of creating devices. Ping responses that report no MAC, and TCP/UDP
+endpoint results, never create a device either, because an IP address alone does
+not identify one. A ping response that reports a universal MAC is handled like
+any other universal MAC. On a typical home network the first map can therefore
+be empty.
+
+### If the map is empty
+
+An empty map is not an empty network. Check what Atlas recorded:
+
+```sh
+hermes -p PROFILE network-atlas status
+hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","limit":10,"offset":0}'
+hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","batch_id":"BATCH_ID","summary":true}'
+```
+
+With no devices, status `guidance.inventory_state` is `empty`, its `notes`
+explain that this is not proof of an empty network, and `guidance.evidence_query`
+names the `unresolved` view. Each unresolved item keeps the observed address,
+the collector's label, `identity_state` and `identity_reason` (for example
+`no_unique_stable_interface`). The batch summary counts what is still unresolved.
+The [unresolved evidence guide](docs/unresolved-evidence.md) explains every field.
+
+To build inventory without inventing identity:
+
+- Record a device you know with `create`, then add its interface and address
+  with the operator commands in
+  [manual seeding](docs/atlas-core.md#operator-updates-and-manual-seeding).
+- Inspect a host through an SSH alias that your policy authorizes, as described below.
+
+Do not assign an unresolved address to an existing device because the IP matches.
 
 ## Machine inventory from an authorized SSH alias
 
@@ -135,19 +178,19 @@ hermes -p PROFILE network-atlas map --format markdown
 ```
 
 Use inspection's returned BATCH_ID and reconciliation's returned DEVICE_ID.
-Successful fixed Linux probes supply hostname, OS, owned interfaces and addresses;
-partial/failed probes retain their actual outcomes. Endpoint responses and IP-only
-discovery are not substitutes for device identity. Retained SSH routes/neighbors
+Successful fixed Linux probes supply hostname, OS, owned interfaces and addresses.
+Partial or failed probes retain their actual outcomes. Endpoint responses and IP-only
+discovery are not substitutes for device identity. Retained SSH routes and neighbors
 can support inferred configured-next-hop relationships to already identified peers,
 not physical links or current reachability. Query `{"view":"topology"}` for evidence
 and unresolved reasons. See [logical topology](docs/authorized-ssh-inspection.md#logical-topology).
 
 ## Model tools
 
-Replace DEVICE_ID and BATCH_ID with returned IDs; collection examples require
+Replace DEVICE_ID and BATCH_ID with returned IDs. Collection examples require
 matching local policy (the quick start enables only passive discovery).
 
-- `network_query` — read stored inventory, status/guidance or history; never discover.
+- `network_query` — read stored inventory, status and guidance, or history; never discover.
   Example: `{"limit":10,"offset":0}`.
 - `network_map` — render stored relations; export is an optional file write.
   Example: `{"format":"markdown","export":false}`.
@@ -155,9 +198,9 @@ matching local policy (the quick start enables only passive discovery).
   Example: `{"network":"home","mode":"passive"}`.
 - `network_reconcile` — apply an eligible local LAN or SSH batch, with safe retries.
   Example: `{"batch_id":"BATCH_ID"}`.
-- `network_inspect` — collect hostname/OS/interface/address inventory from an
+- `network_inspect` — collect hostname, OS, interface and address inventory from an
   authorized SSH alias, even without an existing device. Reconcile its returned
-  batch, then query/map the device. Example: `{"target":"lab-a"}`.
+  batch, then query or map the device. Example: `{"target":"lab-a"}`.
 - `network_check_endpoints` — collect and persist explicitly configured TCP/UDP evidence.
   Example: `{"network":"home"}`; no device or service identity is created.
   For unfinished work, preview with `{"preview_batch_id":"BATCH_ID"}`, then
@@ -169,23 +212,15 @@ matching local policy (the quick start enables only passive discovery).
 
 ## Security boundaries
 
-- Local subprocesses use fixed argv without a shell or caller commands; no sudo.
-- Time and output limits terminate and reap owned local process groups.
-- SSH uses existing keys and strict host-key checks, BatchMode, no PTY, forwarding,
-  LocalCommand or multiplex reuse. Local cleanup cannot guarantee remote cleanup.
-- Configured IPv4 scopes have at most 256 addresses; budgets are code-enforced.
-  Active collection defaults to RFC1918/private and IPv4 link-local ranges;
-  other scopes need [per-network public opt-in](docs/operator-guide.md#collection-grants-and-limits).
-  No raw-socket fallback, service enumeration or absence-based deletion.
-- TCP connects can consume slots and generate logs without application payloads;
-  port 4403 is refused. Same-UID code, executables and SSH config are trusted.
-- UDP sends one empty unicast datagram per selected tuple; local send success or
-  silence is inconclusive. No QUIC or broadcast/multicast discovery is performed.
-- Keep policy, SQLite, WAL, exports and credentials private; use a consistent SQLite
-  backup before upgrades. Existing schema 1..5 stores stay readable; ordinary writes
-  refuse until an operator deliberately runs
-  [upgrade-store](docs/endpoint-checks.md#sharing-and-upgrades) with writers stopped.
-  See the runbook for recovery without deleting history.
+Atlas collects only what the selected profile's policy grants, runs only fixed
+code-owned commands, and never deletes or marks a device offline because it was
+not seen. Collection still has effects: TCP connects can consume connection slots
+and generate logs, and UDP checks send one empty datagram per selected port.
+TCP port 4403 and UDP ports 7, 19 and 4403 are always refused.
+Read [SECURITY.md](SECURITY.md) before enabling active, endpoint or SSH
+collection; it is the complete list of boundaries and trust assumptions.
+Before upgrading Atlas, make a consistent SQLite backup as described in the
+[operator runbook](docs/operator-guide.md#pinned-installs-upgrades-and-rollback).
 
 ## Guides
 

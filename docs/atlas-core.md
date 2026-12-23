@@ -22,25 +22,48 @@ permission or use its identically spelled alias as an identity anchor simply by
 reading that shared store. Ambiguous alias associations authorize no device.
 Authorization is always current local policy, not an access result or atlas fact.
 Native storage resolution can create managed directories, but no read creates or
-migrates the database or changes settings. Store remains Atlas's relational,
-read-only/deadline/transaction boundary rather than a second JSON state store.
+migrates the database or changes settings. The `Store` class in `storage.py`
+reads and writes the SQLite database. It handles read-only opens, deadlines and
+transactions. The only other database access is the explicit converter, which
+copies a legacy store with SQLite's backup API, and a read-only schema check
+before collection. Atlas keeps no other state file.
 
-The original schema is in `storage_schema.sql`; schema 2 adds endpoint projection
-through `storage_endpoints.sql`, schema 3 adds immutable successor reservations
-through `storage_continuations.sql`; schema 4 widens only endpoint projection
-constraints through `storage_endpoint_protocols.sql`, copying exact old row values.
-Schema 5 adds indexes on both relationship device endpoints through
-`storage_relation_indexes.sql`, without rewriting any rows.
-Schema 6 indexes original and canonical-copy observation lookup by batch through
-`storage_observation_indexes.sql`, also without rewriting rows.
-`storage.py` initializes new empty stores at schema 6. Existing schema 1..5 stores
-remain readable but ordinary writable opens refuse; only the explicit native local
-`upgrade-store --writers-stopped` action migrates under a bounded write lock.
-Collection preflights the version before transport, then persistence rechecks
-under its lock; this is not a lock across network effects. Read-only opens
-support schema 1..5 without migration. A nonempty unversioned database or
-future version is refused without repair/downgrade. See endpoint-checks.md for
-upgrade compatibility. Foreign keys are enabled for
+### Schema history
+
+| Schema | Change | File |
+| --- | --- | --- |
+| 1 | Original tables | `storage_schema.sql` |
+| 2 | Endpoint projection | `storage_endpoints.sql` |
+| 3 | Immutable continuation successor reservations | `storage_continuations.sql` |
+| 4 | Endpoint projection constraints widened to TCP and UDP, copying exact old row values | `storage_endpoint_protocols.sql` |
+| 5 | Indexes on both relationship device endpoints, no rows rewritten | `storage_relation_indexes.sql` |
+| 6 | Batch indexes for original and canonical-copy observations, no rows rewritten | `storage_observation_indexes.sql` |
+
+Schema 5 lets a `device_id` relationship query find edges at either endpoint
+without scanning unrelated relationships or every configured-route observation.
+Incident derived edges still validate their original batch and current identity
+support. Schema 6 lets a query load one batch's originals and canonical copies
+without reading unrelated observations. Its compact `(batch_id, entity_id)` index
+keeps original row order without a temporary sort. Canonical-copy reads filter
+kind and anchor within the batch, so each per-original lookup scans that batch's
+copies. Whole-query work can therefore still grow for large admitted batches,
+including the batch unresolved summary. The topology batch provenance page and the
+batch unresolved summary find a batch's frozen relationship membership through the
+same index, and may still sort it. Latest-batch ordering, alias and identity,
+access and historical reads can depend on evidence elsewhere in the store.
+Stores at schema 1 to 5 return the same results, without the newer indexes.
+
+New empty stores start at schema 6. Reads work on any store from schema 1 to 6.
+Writes need schema 6: on schema 1 to 5 ordinary writable opens refuse until the
+explicit local `upgrade-store --writers-stopped` action migrates the store under a
+bounded write lock. Collection checks the version before transport, and
+persistence checks it again under its lock; this is not a lock across network
+effects. A nonempty unversioned database or a future version is refused without
+repair or downgrade. Batch and application records keep `schema_version` 1. See
+[sharing and upgrades](endpoint-checks.md#sharing-and-upgrades) for the upgrade
+procedure.
+
+Foreign keys are enabled for
 every connection. Write transactions use BEGIN IMMEDIATE, bounded busy waits,
 and rollback even on interruption. WAL supports simultaneous readers. SQLite
 may maintain private WAL/shared-memory coordination files; queries do not mutate
@@ -176,7 +199,7 @@ not a naive NULL-entity unresolved predicate. Qualified historical responses,
 unqualified caches, freshness, origin/policy_context and batch/probe coverage stay
 visible; shared foreign knowledge never transfers authority. Zero canonical
 devices can coexist with positive response evidence. See the complete
-[evidence request/response and schema-v1 lineage contract](unresolved-evidence.md).
+[evidence request, response and lineage contract](unresolved-evidence.md).
 
     hermes network-atlas query --query-json '{"access_method":"ssh","limit":10}'
     hermes network-atlas query --query-json '{"view":"history","device_id":"<device-id>","limit":10}'

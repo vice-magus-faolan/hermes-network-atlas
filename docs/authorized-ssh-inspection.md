@@ -8,8 +8,9 @@ and profile selection.
 
 `network_inspect` accepts exactly `{"target":"lab-router"}`. Target is either a
 currently configured authorized SSH alias or an exact stable atlas device ID
-with one unambiguous locally authorized alias association. Names are 1–64 ASCII
-alphanumeric/underscore/hyphen characters and cannot start with a hyphen.
+with one unambiguous locally authorized alias association. Names are 1 to 64
+ASCII letters, digits, underscores or hyphens, and must start with an ASCII letter
+or digit.
 The handler enforces the schema independently of Hermes registry validation.
 There are no hostname, username, port, command, flag, option, probe, credential,
 source, permission, output path or limit arguments. Raw IPs/hostnames are not
@@ -164,7 +165,7 @@ still apply.
 The immutable SSH batch itself is attempt evidence. Query status exposes the
 last local-context attempt immediately, before reconciliation. This also allows
 an unsuccessful unassociated alias attempt to be remembered without fabricating
-a device or migrating the schema. Success means at least one fixed probe returned
+a device. Success means at least one fixed probe returned
 valid parsed output; completion=complete/partial/failed and all probe outcomes
 are shown separately. It is neither proof that every capability works nor proof
 of current reachability. Config authorization remains a separate answer.
@@ -207,9 +208,9 @@ absence. Access records are appended only when a device can be resolved. The raw
 attempt remains queryable even when no device exists. Exact batch-ID replay adds
 no rows/events and returns the same bounded application-time projection, not
 current failure counts. See [uncertainty summaries](unresolved-evidence.md#compact-uncertainty-and-current-state).
-Deadline/audit/SQL/receipt failure
-leaves the immutable batch retryable. Batch/application schema 1 and the existing
-database layout are retained; no topology migration or history rewrite is needed.
+A deadline, audit, SQL or receipt failure leaves the immutable batch retryable.
+Batch and application records keep `schema_version` 1. Saved history is never
+rewritten.
 
 Query `access_method=ssh` means authorized for Network Atlas inspection, NOT
 administration/development access or currently connected. Device details expose
@@ -295,28 +296,9 @@ Unrelated operator relationships do not consume route-evidence bounds; manual
 assertions remain visible in details, filters, status and maps. Queries selecting
 `device_id` check only collector edges incident to that device, at either endpoint;
 unrelated collector volume cannot exhaust that detail query's evidence bound.
-After the explicit schema-5 upgrade, both incident endpoint lookups use indexes;
-native assertions and isolated devices avoid scanning unrelated relationships or
-enumerating all configured-route observation IDs. This is not a constant-time
-whole-query guarantee: incident derived edges still validate their original batch
-and current identity support. Schema 6 additionally indexes observations by batch,
-so loading that batch's originals and canonical copies does not enumerate unrelated
-observations. Its compact `(batch_id, entity_id)` index preserves original row order
-without a temporary sort; canonical-copy reads filter kind/anchor within the batch
-rather than storing the repeated context-qualified anchor in every index entry.
-Per-original copy lookups scan that batch's canonical copies, so whole-query work
-can increase for large admitted batches, including the batch unresolved summary,
-despite the measured source-device-query, storage and write improvements.
-The topology batch provenance page and batch unresolved summary recover frozen
-membership from that batch's relationship observations, joining each entity to its
-original relation receipt. With schema 6's batch index, this membership lookup does
-not enumerate unrelated relationships; it can still sort the selected batch's
-memberships. This does not remove the per-original canonical-copy cost above or
-guarantee lower whole-query work for every batch. Latest-batch ordering,
-alias/identity, access and historical reads can still depend on retained evidence
-elsewhere in the store. Bounded page output does not make the provenance read or
-summary constant-time. Older readable stores
-retain the same results but lack the newer indexes until explicitly upgraded.
+On a schema 6 store these lookups are indexed, but work still grows with large
+batches and retained evidence, so bounded page output is not constant-time; see
+[schema history](atlas-core.md#schema-history) for what each index covers.
 Global inventory, relationship filters without `device_id`, status and maps still
 refuse when current collector candidates exceed `limits.observations`; pagination
 does not bypass that global evidence bound. Per-device detail and map byte/device
