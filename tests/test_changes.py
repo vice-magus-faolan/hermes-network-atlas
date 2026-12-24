@@ -255,6 +255,21 @@ class ChangeReportTests(AtlasFixture):
         self.assertEqual((result["changes"], result["coverage"], result["baseline"]["status"]), ([], [], "none"))
         self.assertFalse(empty.database.exists())
 
+    def test_repeated_history_beyond_the_change_bound_stays_within_a_short_deadline(self):
+        devices = [storage.identifier() for _ in range(5000)]
+        with self.store.transaction():
+            for number in (0, 5):
+                for device in devices:
+                    if not number:
+                        self.store.connection.execute("INSERT INTO devices(id,created_at) VALUES (?,?)",
+                                                      (device, storage.timestamp(day(0))))
+                    core.append_fact(self.store, "device", device, "hostname", device, "ssh:lab-router", "observed",
+                                     storage.timestamp(day(number)), qualified=True, evidence_kind="ssh_response")
+        self.hostname(devices[0], "renamed", 6)
+        short = replace(self.policy, limits=replace(self.policy.limits, operation_timeout_seconds=5))
+        self.assertGreater(len(devices), short.limits.observations)
+        self.assertEqual(self.keys(self.report(2, 7, policy=short)), [("device_fact", devices[0], "hostname")])
+
     def test_invalid_windows_and_exceeded_limits_are_refused(self):
         self.week()
         since, until = (storage.timestamp(day(number)) for number in (2, 7))
