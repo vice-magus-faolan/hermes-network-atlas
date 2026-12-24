@@ -414,9 +414,10 @@ class TopologyInspectionTests(AtlasFixture):
             results.append((answer, whole, membership[0][1], membership[0][2], copies))
         return results
 
-    def assert_batch_membership_work(self, receipt, baseline, *, whole_margin=2000):
+    def assert_batch_membership_work(self, receipt, baseline, *, whole_margins=(2000, 2000)):
         measured = self.batch_public_work(receipt)
-        for view, small, large in zip(("topology", "unresolved summary"), baseline, measured, strict=True):
+        for view, small, large, whole_margin in zip(
+                ("topology", "unresolved summary"), baseline, measured, whole_margins, strict=True):
             self.assertEqual(large[0], small[0])
             print("Public membership growth:", view, "whole", small[1], large[1],
                   "whole margin", whole_margin, "membership", small[2], large[2],
@@ -854,12 +855,13 @@ class TopologyInspectionTests(AtlasFixture):
         self.assertEqual(total, 4224)
         self.assertGreater(total, self.policy.limits.observations)
         print("Collector public batch volume:", self.counts(), flush=True)
-        # The complete read also includes latest-batch/probe/identity lookups.
-        # Allow at most 500 VM instructions per additional real batch plus the
-        # 2,000-step fixed slack; this is not a constant-time claim for those
-        # store-dependent reads. Membership itself keeps its separate 1,000 cap.
+        # Topology keeps the fixed 2,000-step slack. Summary also runs ten
+        # device-identity lineage queries over ten originals per other batch,
+        # plus interface lineage and probe totals. Budget 1,000 instructions
+        # per added batch for that documented store-dependent work, not a
+        # constant-time summary claim. Membership retains its own 1,000 cap.
         self.assert_batch_membership_work(receipts[0], baseline_work["public_batch"],
-                                          whole_margin=2000 + 65 * 500)
+                                          whole_margins=(2000, 2000 + 65 * 1000))
         batch_work = []
         answer, large_work, plans = self.device_query_work({"device_id": sources[0]}, batch_work=batch_work)
         self.assertEqual({r["id"] for r in answer["devices"][0]["relationships"]},
