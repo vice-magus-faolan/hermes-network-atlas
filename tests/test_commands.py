@@ -52,6 +52,36 @@ class OperatorStatusTests(unittest.TestCase):
         self.assertNotIn('error', json.loads(tools.Handlers(loader).query({'view': 'status'})))
         loader.assert_called_once_with()
 
+    def test_parent_help_describes_every_registered_command(self):
+        parser = argparse.ArgumentParser(prog="network-atlas", allow_abbrev=False)
+        commands.setup_parser(parser)
+        # Take the names from the parser so a new command cannot skip its description.
+        registered = next(action for action in parser._actions
+                          if isinstance(action, argparse._SubParsersAction)).choices
+        self.assertTrue(registered)
+        output = io.StringIO()
+        with patch.dict(os.environ, {"COLUMNS": "200"}), redirect_stdout(output), \
+                self.assertRaises(SystemExit) as finished:
+            parser.parse_args(["--help"])
+        self.assertEqual(finished.exception.code, 0)
+        rows = [line.split(None, 1) for line in output.getvalue().splitlines()]
+        descriptions = {}
+        for name in registered:
+            with self.subTest(command=name):
+                described = [row[1] for row in rows if len(row) == 2 and row[0] == name]
+                self.assertEqual(len(described), 1, "exactly one described line in parent help")
+                descriptions[name] = described[0]
+        self.assertEqual(len(set(descriptions.values())), len(registered), "descriptions must tell commands apart")
+
+    def test_missing_unknown_and_abbreviated_commands_are_rejected(self):
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        commands.setup_parser(parser)
+        for argv in ([], ["unknown"], ["stat"], ["status", "extra"], ["create"], ["create", "--nam", "Synthetic"],
+                     ["upgrade-store"], ["convert-legacy", "--accept-legacy-policy"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as rejected:
+                parser.parse_args(argv)
+            self.assertEqual(rejected.exception.code, 2)
+
     def test_empty_status_has_consistent_counts_scopes_and_no_file_effects(self):
         before = set(self.home.rglob("*"))
         result = json.loads(self.handlers.command("status"))

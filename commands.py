@@ -25,7 +25,8 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     # Semantic values reach the shared validators, whose diagnostics never echo
     # invalid values. Native argparse still owns syntax/unknown-option errors.
     commands = parser.add_subparsers(dest="atlas_action", required=True)
-    commands.add_parser("status", allow_abbrev=False)
+    commands.add_parser("status", allow_abbrev=False,
+                        help="Show stored inventory, collection history, local policy and database path; no collection")
     conversion = commands.add_parser("convert-legacy", allow_abbrev=False,
                                      help="Deliberate first legacy migration, not converted-profile recovery; "
                                           "stop all Atlas writers first")
@@ -38,37 +39,49 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     upgrade.add_argument("--writers-stopped", required=True, action="store_true")
     create = commands.add_parser("create", allow_abbrev=False, help="Create a known device (not an observation)")
     create.add_argument("--name", required=True)
-    for action in ("update", "validate-update"):
-        update = commands.add_parser(action, allow_abbrev=False)
+    for action, summary in (("update", "Record an operator assertion about an existing device"),
+                            ("validate-update", "Check a proposed update without applying or saving it")):
+        update = commands.add_parser(action, allow_abbrev=False, help=summary)
         update.add_argument("--device-id", required=True)
         update.add_argument("--field", required=True, help="Documented operator update field")
         update.add_argument("--value-json", required=True, help="Bounded JSON scalar or typed relationship")
-    interface = commands.add_parser("interface", allow_abbrev=False)
+    interface = commands.add_parser("interface", allow_abbrev=False,
+                                    help="Record an interface on an existing device")
     interface.add_argument("--device-id", required=True)
     interface.add_argument("--name", required=True)
     interface.add_argument("--mac")
     interface.add_argument("--interface-type", default="unknown")
-    address = commands.add_parser("address", allow_abbrev=False)
+    address = commands.add_parser("address", allow_abbrev=False,
+                                  help="Record an IP address on an existing interface")
     address.add_argument("--interface-id", required=True)
     address.add_argument("--address", required=True)
     address.add_argument("--prefix-length", required=True)
-    ended = commands.add_parser("end-address", allow_abbrev=False)
+    ended = commands.add_parser("end-address", allow_abbrev=False,
+                                help="End a recorded address assignment; history is kept")
     ended.add_argument("--assignment-id", required=True)
-    query = commands.add_parser("query", allow_abbrev=False)
+    query = commands.add_parser("query", allow_abbrev=False,
+                                help="Read stored devices, history or evidence; no collection")
     query.add_argument("--query-json", default="{}")
-    map_parser = commands.add_parser("map", allow_abbrev=False)
+    map_parser = commands.add_parser("map", allow_abbrev=False,
+                                     help="Map stored inventory; no collection; writes files only with --export")
     map_parser.add_argument("--format", default="text", help="text, markdown or mermaid")
     map_parser.add_argument("--export", action="store_true")
-    discover = commands.add_parser("discover", allow_abbrev=False)
+    discover = commands.add_parser("discover", allow_abbrev=False,
+                                   help="Collect from an authorized network and save a batch; inventory unchanged")
     discover.add_argument("--network", required=True)
     discover.add_argument("--mode", required=True, help="passive or ping")
-    reconcile_parser = commands.add_parser("reconcile", allow_abbrev=False)
+    reconcile_parser = commands.add_parser("reconcile", allow_abbrev=False,
+                                           help="Apply a saved LAN or SSH batch to inventory; no collection")
     reconcile_parser.add_argument("--batch-id")
-    inspect_parser = commands.add_parser("inspect", allow_abbrev=False)
+    inspect_parser = commands.add_parser("inspect", allow_abbrev=False,
+                                         help="Collect from an authorized host over SSH and save a batch; "
+                                              "inventory unchanged")
     inspect_parser.add_argument("--target", required=True)
-    endpoints = commands.add_parser("check-endpoints", allow_abbrev=False)
+    endpoints = commands.add_parser("check-endpoints", allow_abbrev=False,
+                                    help="Make new TCP/UDP checks on an authorized network and save the results")
     endpoints.add_argument("network")
-    resume = commands.add_parser("resume-endpoints", allow_abbrev=False)
+    resume = commands.add_parser("resume-endpoints", allow_abbrev=False,
+                                 help="Finish processing a saved endpoint batch; no network contact")
     resume.add_argument("batch_id", help="Resume stored local endpoint evidence; never collects")
     preview = commands.add_parser("preview-endpoints", allow_abbrev=False,
                                   help="Read remaining unattempted work; no collection")
