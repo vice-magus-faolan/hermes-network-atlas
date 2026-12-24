@@ -12,7 +12,7 @@ from .facts import RELATION_TYPES, evidence, freshness, selected_facts, selectio
 from .storage import Store, timestamp, utc_now
 from .updates import DEVICE_TYPES, _text
 from .inspection_evidence import latest_inspection, most_recent_inspection
-from .batches import OUTCOMES, reconciliation_scopes
+from .batches import OUTCOMES, reconciliation_query
 from .ssh_identity import alias_is_ambiguous
 from .unresolved import query_evidence
 from .endpoints import endpoint_counts, query_endpoints
@@ -344,13 +344,10 @@ def _pending_guidance(store: Store, limit: int) -> tuple[int, dict]:
                "AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.batch_id=b.id)")
     context = str(store.policy.home)
     total = store.connection.execute("SELECT COUNT(*)" + pending, (context,)).fetchone()[0]
-    scopes = reconciliation_scopes(store.policy)
-    match = " OR ".join("(b.collector=? AND b.scope_name=? AND b.scope_value=?)" for _ in scopes) or "0"
-    eligible = pending + " AND (" + match + ")"
-    bindings = (context, *(value for scope in scopes for value in scope))
-    count = store.connection.execute("SELECT COUNT(*)" + eligible, bindings).fetchone()[0]
-    rows = store.connection.execute("SELECT b.id" + eligible + " ORDER BY b.ended_at DESC,b.id DESC LIMIT ?",
-                                    (*bindings, limit)).fetchall()
+    count_sql, bindings = reconciliation_query(store.policy, count=True)
+    count = store.connection.execute(count_sql, bindings).fetchone()[0]
+    sql, bindings = reconciliation_query(store.policy)
+    rows = store.connection.execute(sql + " LIMIT ?", (*bindings, limit)).fetchall()
     return total, {"items": [{"tool": "network_reconcile", "parameters": {"batch_id": row["id"]}} for row in rows],
                    "total_count": count, "omitted_count": count - len(rows)}
 

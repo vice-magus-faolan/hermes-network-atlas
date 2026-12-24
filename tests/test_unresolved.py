@@ -125,26 +125,92 @@ class UnresolvedEvidenceTests(unittest.TestCase):
             self.assertEqual(guidance["unapplied_local_batches"], 7)
             page = guidance["reconcilable_batches"]
             self.assertEqual((len(page["items"]), page["total_count"], page["omitted_count"]), (5, 7, 2))
-            self.assertTrue({item["parameters"]["batch_id"] for item in page["items"]} <= ids)
+            self.assertEqual([item["parameters"]["batch_id"] for item in page["items"]],
+                             sorted(ids, reverse=True)[:5])
             self.assertTrue(all(item["tool"] == "network_reconcile" for item in page["items"]))
+            policy = replace(self.policy, limits=replace(self.policy.limits, result_count=2))
+            small = json.loads(handlers.query({"view": "status"}))["guidance"]["reconcilable_batches"]
+            self.assertEqual(small["items"], page["items"][:2])
+            self.assertEqual((small["total_count"], small["omitted_count"]), (7, 5))
             for raw in ({}, {"networks": {"lab": {"cidr": "198.51.100.0/24", "discovery": {"ping": True}}}}):
                 policy = config.validate_policy(raw, self.home)
                 denied = json.loads(handlers.query({"view": "status"}))["guidance"]
                 self.assertEqual(denied["unapplied_local_batches"], 7)
                 self.assertEqual(denied["reconcilable_batches"]["total_count"], 0)
                 self.assertEqual(denied["inspection_targets"]["items"], [])
+                self.assertIn("no unapplied locally authorized batch", json.loads(handlers.reconcile({}))["error"])
+                self.assertIn("error", json.loads(handlers.reconcile(page["items"][0]["parameters"])))
             raw = synthetic_policy()
             raw["store"] = {"shared_sqlite_path": str(self.policy.database)}
             policy = config.validate_policy(raw, self.home / "reader")
             foreign = json.loads(handlers.query({"view": "status"}))["guidance"]
             self.assertEqual(foreign["unapplied_local_batches"], 0)
             self.assertEqual(foreign["reconcilable_batches"]["items"], [])
+            self.assertIn("error", json.loads(handlers.reconcile(page["items"][0]["parameters"])))
             transport.assert_not_called()
         self.assertEqual(self.snapshot(), before)
-        self.apply(next(iter(ids)))
         policy = self.policy
-        self.assertEqual(json.loads(handlers.query({"view": "status"}))["guidance"][
-            "reconcilable_batches"]["total_count"], 6)
+        # Drain multiple bounded pages. Automatic selection and exact public
+        # suggestions must agree, including ties, without status applying them.
+        for index, expected in enumerate(sorted(ids, reverse=True)):
+            before = self.snapshot()
+            with patch("subprocess.Popen", side_effect=AssertionError("guidance attempted transport")):
+                page = json.loads(handlers.query({"view": "status"}))["guidance"]["reconcilable_batches"]
+            self.assertEqual(self.snapshot(), before)
+            suggestion = page["items"][0]
+            self.assertEqual(suggestion["parameters"], {"batch_id": expected})
+            self.assertEqual(page["total_count"], len(ids) - index)
+            applied = json.loads(handlers.reconcile({} if index % 2 == 0 else suggestion["parameters"]))
+            self.assertEqual(applied["batch_id"], expected)
+            self.assertTrue(applied["applied"])
+            before = self.snapshot()
+            self.assertEqual(json.loads(handlers.reconcile(suggestion["parameters"])), applied)
+            self.assertEqual(self.snapshot(), before)
+        guidance = json.loads(handlers.query({"view": "status"}))["guidance"]
+        self.assertEqual(guidance["unapplied_local_batches"], 0)
+        self.assertEqual(guidance["reconcilable_batches"], {"items": [], "total_count": 0, "omitted_count": 0})
+
+    def test_guidance_mixed_collectors_current_grants_and_foreign_newest_batch(self):
+        earlier = NOW - timedelta(seconds=1)
+        ping = self.batch(at=earlier)
+        passive = self.batch(collector="local_passive")
+        stamp = storage.timestamp(NOW)
+        probe = batches.Probe("ssh_hostname", "success", stamp, stamp,
+                             "exact_target", "lab-router", "ssh_response")
+        ssh = batches.store_batch(self.store, "ssh", "lab-router", stamp, stamp, "complete", (probe,))
+        applied = self.batch(at=earlier)
+        self.apply(applied)
+        foreign_policy = replace(self.policy, home=self.home / "foreign")
+        with storage.Store(foreign_policy, writable=True) as foreign_store:
+            foreign = self.batch(at=NOW + timedelta(seconds=1), store=foreign_store)
+        policy = self.policy
+        handlers = tools.Handlers(lambda: policy)
+        ordered = sorted((passive, ssh), reverse=True) + [ping]
+        cases = ((self.policy, ordered),
+                 (replace(self.policy, ssh_enabled=False), [passive, ping]),
+                 (replace(self.policy, networks=tuple(replace(net, allow_public=False)
+                                                     for net in self.policy.networks)),
+                  sorted((passive, ssh), reverse=True)))
+        before = self.snapshot()
+        for policy, expected in cases:
+            with self.subTest(policy=policy), patch(
+                    "subprocess.Popen", side_effect=AssertionError("guidance attempted transport")):
+                guidance = json.loads(handlers.query({"view": "status"}))["guidance"]
+                page = guidance["reconcilable_batches"]
+                self.assertEqual(guidance["unapplied_local_batches"], 3)
+                self.assertEqual([item["parameters"]["batch_id"] for item in page["items"]], expected)
+                self.assertEqual((page["total_count"], page["omitted_count"]), (len(expected), 0))
+                self.assertNotIn(foreign, expected)
+                self.assertNotIn(applied, expected)
+                self.assertEqual(self.snapshot(), before)
+        policy = self.policy
+        for index, expected in enumerate(ordered):
+            suggestion = json.loads(handlers.query({"view": "status"}))["guidance"]["reconcilable_batches"]["items"][0]
+            self.assertEqual(suggestion["parameters"]["batch_id"], expected)
+            result = json.loads(handlers.reconcile({} if index == 0 else suggestion["parameters"]))
+            self.assertEqual(result["batch_id"], expected)
+            self.assertTrue(result["applied"])
+        self.assertIn("no unapplied locally authorized batch", json.loads(handlers.reconcile({}))["error"])
 
     def test_exact_address_batch_validation_and_empty_unknown(self):
         first = self.batch([self.observation(), self.observation("192.0.2.11")])
