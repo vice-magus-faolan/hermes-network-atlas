@@ -352,13 +352,22 @@ class TopologyInspectionTests(AtlasFixture):
         """Measure every SQL instruction in the real public read, not just edge lookup."""
         statements, ticks = [], []
         quantum = 10 if statement_work is not None else 100
-        enter = storage.Store.__enter__
-        def measured_enter(store):
-            enter(store)
-            store.connection.set_trace_callback(lambda sql: statements.append((sql, len(ticks))))
-            store.connection.set_progress_handler(lambda: ticks.append(1) or store.check_deadline() or False, quantum)
-            return store
-        with patch.object(storage.Store, "__enter__", measured_enter):
+        connect = storage.sqlite3.connect
+        progress_handler = storage._DeadlineConnection.set_progress_handler
+        def measured_connect(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(lambda sql: statements.append((sql, len(ticks))))
+            return connection
+        def measured_progress(connection, callback, interval=0):
+            # Count from connection setup through snapshot rollback. Preserve
+            # every production deadline callback, including its disable during
+            # rollback; only sampling becomes finer (never a longer deadline).
+            def progress():
+                ticks.append(1)
+                return callback() if callback is not None else False
+            progress_handler(connection, progress, quantum)
+        with (patch.object(storage.sqlite3, "connect", measured_connect),
+              patch.object(storage._DeadlineConnection, "set_progress_handler", measured_progress)):
             answer = json.loads(self.handlers.query(params))
         self.assertNotIn("error", answer)
         ends = [start for _, start in statements[1:]] + [len(ticks)]
@@ -402,12 +411,18 @@ class TopologyInspectionTests(AtlasFixture):
             results.append((answer, whole, membership[0][1], membership[0][2], copies))
         return results
 
-    def assert_batch_membership_work(self, receipt, baseline):
+    def assert_batch_membership_work(self, receipt, baseline, *, whole_margin=2000):
         measured = self.batch_public_work(receipt)
-        for small, large in zip(baseline, measured, strict=True):
+        for view, small, large in zip(("topology", "unresolved summary"), baseline, measured, strict=True):
             self.assertEqual(large[0], small[0])
-            print("Public membership growth: whole", small[1], large[1],
-                  "membership", small[2], large[2], "copy steps", small[4], large[4], flush=True)
+            print("Public membership growth:", view, "whole", small[1], large[1],
+                  "whole margin", whole_margin, "membership", small[2], large[2],
+                  "copy steps", small[4], large[4], flush=True)
+            # Gate the complete public read, including identity, joins, copies
+            # and summary work, not only the indexed membership statement.
+            # Fixed VM-instruction slack allows B-tree depth/rounding changes,
+            # but not scanning the unrelated manual graph's 4,100 edges.
+            self.assertLessEqual(large[1], small[1] + whole_margin, view)
             self.assertLessEqual(large[2], small[2] + 1000, large[3])
             self.assertFalse(any("SCAN r" in step for step in large[3]), large[3])
             self.assertTrue(any("observation_batch" in step for step in large[3]), large[3])
@@ -836,7 +851,12 @@ class TopologyInspectionTests(AtlasFixture):
         self.assertEqual(total, 4224)
         self.assertGreater(total, self.policy.limits.observations)
         print("Collector public batch volume:", self.counts(), flush=True)
-        self.assert_batch_membership_work(receipts[0], baseline_work["public_batch"])
+        # The complete read also includes latest-batch/probe/identity lookups.
+        # Allow at most 500 VM instructions per additional real batch plus the
+        # 2,000-step fixed slack; this is not a constant-time claim for those
+        # store-dependent reads. Membership itself keeps its separate 1,000 cap.
+        self.assert_batch_membership_work(receipts[0], baseline_work["public_batch"],
+                                          whole_margin=2000 + 65 * 500)
         batch_work = []
         answer, large_work, plans = self.device_query_work({"device_id": sources[0]}, batch_work=batch_work)
         self.assertEqual({r["id"] for r in answer["devices"][0]["relationships"]},
@@ -1110,7 +1130,19 @@ class TopologyInspectionTests(AtlasFixture):
         snapshot = list(self.store.connection.iterdump())
         self.assertEqual(json.loads(self.handlers.reconcile({"batch_id": receipt["batch_id"]})), applied)
         self.assertEqual(list(self.store.connection.iterdump()), snapshot)
-        self.batch_public_work(receipt)
+        selected_entities = self.store.connection.execute(
+            "SELECT COUNT(*) FROM observations WHERE batch_id=? AND entity_id IS NOT NULL",
+            (receipt["batch_id"],)).fetchone()[0]
+        # The compact index visits ALL selected-batch entity-bearing rows,
+        # including the 4,000 canonical route copies, not just the one edge.
+        self.assertGreaterEqual(selected_entities, 4000)
+        for view, measured in zip(("topology", "unresolved summary"), self.batch_public_work(receipt), strict=True):
+            # Twelve VM instructions per entity plus 1,000 fixed steps permits
+            # the batch-local filter/join/sort, not a quadratic route scan.
+            bound = 12 * selected_entities + 1000
+            print("4,000-route membership bound:", view, "entities", selected_entities,
+                  "whole", measured[1], "membership", measured[2], "bound", bound, flush=True)
+            self.assertLessEqual(measured[2], bound, measured[3])
         comparisons = self.compare_batch_index_reads([
             {"device_id": source}, {"device_id": peer}, {"device_id": self.device},
             {"device_id": peer, "relationship": "routes_via", "related_to": source}])

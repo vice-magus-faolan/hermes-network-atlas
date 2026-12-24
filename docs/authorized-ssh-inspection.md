@@ -297,7 +297,12 @@ assertions remain visible in details, filters, status and maps. Queries selectin
 `device_id` check only collector edges incident to that device, at either endpoint;
 unrelated collector volume cannot exhaust that detail query's evidence bound.
 On a schema 6 store these lookups are indexed, but work still grows with large
-batches and retained evidence, so bounded page output is not constant-time; see
+batches and retained evidence, so bounded page output is not constant-time.
+Topology provenance and batch unresolved-summary membership visit every
+entity-bearing observation in the selected batch, including canonical copies,
+not just its configured-route relationship rows. Readable schema 4/5 stores
+retain store-wide relationship-observation work for membership until the operator
+runs `upgrade-store --writers-stopped`; a read never upgrades the store. See
 [schema history](atlas-core.md#schema-history) for what each index covers.
 Global inventory, relationship filters without `device_id`, status and maps still
 refuse when current collector candidates exceed `limits.observations`; pagination
