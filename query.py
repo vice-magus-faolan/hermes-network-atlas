@@ -344,8 +344,9 @@ def _pending_guidance(store: Store, limit: int) -> tuple[int, dict]:
                "AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.batch_id=b.id)")
     context = str(store.policy.home)
     total = store.connection.execute("SELECT COUNT(*)" + pending, (context,)).fetchone()[0]
+    count_sql, bindings = reconciliation_query(store.policy, count=True)
+    count = store.connection.execute(count_sql, bindings).fetchone()[0]
     sql, bindings = reconciliation_query(store.policy)
-    count = store.connection.execute("SELECT COUNT(*) FROM (" + sql + ")", bindings).fetchone()[0]
     rows = store.connection.execute(sql + " LIMIT ?", (*bindings, limit)).fetchall()
     return total, {"items": [{"tool": "network_reconcile", "parameters": {"batch_id": row["id"]}} for row in rows],
                    "total_count": count, "omitted_count": count - len(rows)}

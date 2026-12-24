@@ -77,18 +77,19 @@ def reconciliation_scopes(policy: Policy) -> list[tuple[str, str, str]]:
     return allowed + [("ssh", alias, alias) for alias in policy.authorized_aliases]
 
 
-def reconciliation_query(policy: Policy) -> tuple[str, tuple[str, ...]]:
+def reconciliation_query(policy: Policy, *, count: bool = False) -> tuple[str, tuple[str, ...]]:
     """Ordered unapplied local LAN/SSH candidates; callers bound rows, not history.
 
-    Guidance counts this same selection before limiting its suggestions. Explicit
-    batch-ID validation and idempotent application retries remain in reconcile.
+    Counts use the same eligibility without sorting/materializing full history.
+    Explicit batch-ID validation and idempotent retries remain in reconcile.
     """
     scopes = reconciliation_scopes(policy)
     match = " OR ".join("(b.collector=? AND b.scope_name=? AND b.scope_value=?)" for _ in scopes) or "0"
     bindings = (str(policy.home), *(value for scope in scopes for value in scope))
-    return ("SELECT b.* FROM batches b WHERE b.policy_context=? AND (" + match + ") "
-            "AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.batch_id=b.id) "
-            "ORDER BY b.ended_at DESC,b.id DESC", bindings)
+    projection = "COUNT(*)" if count else "b.*"
+    order = "" if count else " ORDER BY b.ended_at DESC,b.id DESC"
+    return ("SELECT " + projection + " FROM batches b WHERE b.policy_context=? AND (" + match + ") "
+            "AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.batch_id=b.id)" + order, bindings)
 
 
 def _scope(store: Store, collector: str, scope_name: str) -> tuple[str, str, str]:
