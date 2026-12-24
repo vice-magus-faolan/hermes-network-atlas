@@ -153,6 +153,43 @@ class PersistenceTests(AtlasFixture):
                 storage.upgrade_store(policy, writers_stopped=True)
             self.assertEqual(policy.database.read_bytes(), before)
 
+    def test_every_legacy_schema_refuses_ordinary_writable_open_without_mutation(self):
+        # Stop the real migration chain at each shipped schema, as in the native
+        # upgrade fixtures. Do not relabel a schema-6 database with an old number.
+        migrations = ("_migrate_endpoints", "_migrate_continuations", "_migrate_endpoint_protocols",
+                      "_migrate_relation_indexes", "_migrate_observation_indexes")
+        self.assertEqual(len(migrations), storage.SCHEMA_VERSION - 1)
+        for version in range(1, storage.SCHEMA_VERSION):
+            with self.subTest(version=version):
+                policy = config.validate_policy({}, self.home / f"legacy-{version}")
+                with (patch.object(storage, "SCHEMA_VERSION", version),
+                      patch.object(storage, migrations[version - 1], return_value=None)):
+                    with storage.Store(policy, writable=True) as old:
+                        device = core.create_device(old, "Retained legacy fact", now=NOW)["device_id"]
+                with storage.Store(policy) as reader:
+                    self.assertEqual(reader.schema_version, version)
+                    before = list(reader.connection.iterdump())
+                    ddl = list(reader.connection.execute("SELECT * FROM sqlite_master ORDER BY name"))
+                    self.assertTrue(reader.require("devices", device))
+                    journal = reader.connection.execute("PRAGMA journal_mode").fetchone()[0]
+                physical = policy.database.read_bytes()
+                mode = policy.database.stat().st_mode
+                # Repeated cold ordinary opens must refuse, not implicitly run
+                # any additive migration or leave a partially upgraded store.
+                for _ in range(2):
+                    with self.assertRaises(storage.UpgradeRequiredError) as refused:
+                        storage.Store(policy, writable=True)
+                    self.assertIn("upgrade-store --writers-stopped", refused.exception.diagnostic)
+                    self.assertEqual(policy.database.read_bytes(), physical)
+                    self.assertEqual(policy.database.stat().st_mode, mode)
+                    with storage.Store(policy) as reader:
+                        self.assertEqual(reader.schema_version, version)
+                        self.assertEqual(list(reader.connection.iterdump()), before)
+                        self.assertEqual(list(reader.connection.execute(
+                            "SELECT * FROM sqlite_master ORDER BY name")), ddl)
+                        self.assertEqual(reader.connection.execute("PRAGMA journal_mode").fetchone()[0], journal)
+                print("Ordinary writable open refused unchanged legacy schema:", version, flush=True)
+
     def test_fresh_schema6_indexes_and_older_version_ceiling_refusal(self):
         self.assertEqual(self.store.schema_version, 6)
         for name, columns in (("relation_source_device", ["source_device"]),

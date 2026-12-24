@@ -49,8 +49,13 @@ kind and anchor within the batch, so each per-original lookup scans that batch's
 copies. Whole-query work can therefore still grow for large admitted batches,
 including the batch unresolved summary. The topology batch provenance page and the
 batch unresolved summary find a batch's frozen relationship membership through the
-same index, and may still sort it. Latest-batch ordering, alias and identity,
-access and historical reads can depend on evidence elsewhere in the store.
+same index, and may still sort it. That membership lookup visits all entity-bearing
+observations in the selected batch, including canonical copies, before filtering
+for configured-route relationship evidence; it does not visit only relationship
+rows. Latest-batch ordering, alias and identity, access and historical reads can
+depend on evidence elsewhere in the store. Readable schema 4/5 stores still do
+store-wide relationship-observation work for batch membership until explicit
+`upgrade-store --writers-stopped` adds the schema 6 index. Reads do not add it.
 Stores at schema 1 to 5 return the same results, without the newer indexes.
 
 New empty stores start at schema 6. Reads work on any store from schema 1 to 6.
