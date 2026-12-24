@@ -177,8 +177,9 @@ class PersistenceTests(AtlasFixture):
                 # Repeated cold ordinary opens must refuse, not implicitly run
                 # any additive migration or leave a partially upgraded store.
                 for _ in range(2):
-                    with self.assertRaisesRegex(storage.UpgradeRequiredError, "upgrade-store --writers-stopped"):
+                    with self.assertRaises(storage.UpgradeRequiredError) as refused:
                         storage.Store(policy, writable=True)
+                    self.assertIn("upgrade-store --writers-stopped", refused.exception.diagnostic)
                     self.assertEqual(policy.database.read_bytes(), physical)
                     self.assertEqual(policy.database.stat().st_mode, mode)
                     with storage.Store(policy) as reader:

@@ -357,6 +357,9 @@ class TopologyInspectionTests(AtlasFixture):
         def measured_connect(*args, **kwargs):
             connection = connect(*args, **kwargs)
             connection.set_trace_callback(lambda sql: statements.append((sql, len(ticks))))
+            # Topology/device reads also use ordinary SQLite connections,
+            # whereas unresolved summaries bind a deadline-aware connection.
+            progress_handler(connection, lambda: ticks.append(1) or False, quantum)
             return connection
         def measured_progress(connection, callback, interval=0):
             # Count from connection setup through snapshot rollback. Preserve
