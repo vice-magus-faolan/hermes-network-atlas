@@ -16,7 +16,7 @@ import re
 import sqlite3
 import time
 
-from .batches import _scope, reconciliation_scopes
+from .batches import _scope, reconciliation_query
 from .config import NAME_PATTERN, Policy
 from .errors import RequestError
 from .core import _positive
@@ -60,13 +60,8 @@ def _rows(store: Store, sql: str, args: tuple = ()) -> list:
 
 def _select(store: Store, batch_id: str | None):
     if batch_id is None:
-        allowed = reconciliation_scopes(store.policy)
-        scope_sql = " OR ".join("(b.collector=? AND b.scope_name=? AND b.scope_value=?)" for _ in allowed) or "0"
-        bindings = tuple(value for scope in allowed for value in scope)
-        row = store.connection.execute("""SELECT b.* FROM batches b WHERE b.policy_context=?
-          AND (""" + scope_sql + """) AND NOT EXISTS
-          (SELECT 1 FROM applications a WHERE a.batch_id=b.id) ORDER BY b.ended_at DESC,b.id DESC LIMIT 1""",
-          (str(store.policy.home), *bindings)).fetchone()
+        sql, bindings = reconciliation_query(store.policy)
+        row = store.connection.execute(sql + " LIMIT 1", bindings).fetchone()
         if row is None:
             raise RequestError("batch_id: no unapplied locally authorized batch; collect or select an eligible batch")
     else:
