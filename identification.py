@@ -101,7 +101,10 @@ def _timing(row, observed: str) -> str:
 def _selected(store: Store, device: str, field: str, now: datetime) -> dict:
     facts = selected_facts(store.connection, "device", device, now, store.policy.stale_after_days,
                            store.policy.limits.result_count, field=field)
-    return facts.get(field, {"value": None, "evidence": []})
+    fact = facts.get(field, {"value": None, "evidence": []})
+    # One stored guess must not support or contradict another.
+    inferred = any(entry["confidence"] == "inferred" for entry in fact["evidence"])
+    return {"value": None, "evidence": []} if inferred else fact
 
 
 def _hostname(store: Store, batch: str, now: datetime) -> tuple[str | None, list]:
@@ -287,7 +290,9 @@ def _reconcile_action(store: Store, item: dict, usable: bool, named: str | None)
              "parameters": {"batch_id": batch["id"]}, "why":
              "Applies the whole saved batch with the existing identity rules, which "
              + ("name the device assessed as meets_identity_rule." if named else
-                "would record a new device instead of linking a stored one.")}]
+                "would record a new device instead of linking a stored one.")
+             + (" If you know the inspected host is a stored device, first associate the SSH alias with it "
+                "using the local CLI update command." if batch["collector"] == "ssh" and not named else "")}]
 
 
 def _inspectable(store: Store, device: str) -> bool:
@@ -319,6 +324,19 @@ def _optional_actions(store: Store, item: dict, signals: Signals, candidates: li
                        "This host's neighbor cache may hold a MAC for the address. A result is new evidence; "
                        "it does not relabel this observation."})
     return result
+
+
+def _next_actions(store: Store, item: dict, signals: Signals, candidates: list, status: str) -> list[dict]:
+    """Order supported choices; without one well-supported device, doing nothing comes first."""
+    usable, named = _rule(item, signals)
+    apply = _reconcile_action(store, item, usable, named)
+    options = _optional_actions(store, item, signals, candidates)
+    leave = [{"action": "leave_unresolved", "effect": "none", "why":
+              "A supported outcome. The observation stays stored with its provenance and is not linked to any device."}]
+    if apply and candidates and not named and item["batch"]["collector"] == "ssh":
+        # An unassociated alias would duplicate a host the operator may already have.
+        return leave + apply + options
+    return apply + (options + leave if apply or status == "supported_candidate" else leave + options)
 
 
 def _established(item: dict) -> dict | None:
@@ -353,11 +371,6 @@ def identify(store: Store, item: dict, now: datetime) -> dict:
     usable, named = _rule(item, signals)
     candidates = _candidates(store, item, signals, named, now)
     status = _status(candidates)
-    apply = _reconcile_action(store, item, usable, named)
-    options = _optional_actions(store, item, signals, candidates)
-    leave = [{"action": "leave_unresolved", "effect": "none", "why":
-              "A supported outcome. The observation stays stored with its provenance and is not linked to any device."}]
-    # Without one well-supported device, doing nothing is the first choice.
-    ordered = options + leave if apply or status == "supported_candidate" else leave + options
     return {"status": status, "meaning": STATUS[status], "established": None, "candidates": candidates,
-            "missing": _missing(item, signals, usable), "next_actions": apply + ordered}
+            "missing": _missing(item, signals, usable),
+            "next_actions": _next_actions(store, item, signals, candidates, status)}

@@ -240,10 +240,14 @@ class IdentificationTests(AtlasFixture):
                          ("no_safe_match", {by_mac: ("weak", ["unstable_mac"], [])}, ["leave_unresolved"]))
 
         self.update("hostname", "shared-name", now=day(0))
+        # A model's inferred hostname is itself a guess and supports nothing.
+        self.update("hostname", "shared-name", operator=False, device=by_mac, now=day(0))
         answer = self.explain(self.ssh(1, hostname="shared-name"), "hostname")
         self.assertEqual((answer["status"], self.judged(answer)),
                          ("no_safe_match", {self.device: ("weak", ["hostname"], [])}))
-        self.assertIn("new device", answer["next_actions"][0]["why"])
+        # Applying it now would duplicate the host if the guess is right, so that is not the first choice.
+        self.assertEqual(self.actions(answer), ["leave_unresolved", "reconcile_batch"])
+        self.assertIn("first associate the SSH alias", answer["next_actions"][1]["why"])
 
     def test_agreeing_weak_identifiers_are_supported_but_reconciliation_still_refuses(self):
         device, _ = self.known("Phone", mac=PRIVATE_MAC, address=IP_A)

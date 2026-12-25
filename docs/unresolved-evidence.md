@@ -219,7 +219,8 @@ Each candidate has an `assessment`:
 - `contradicted`: some stored evidence counts against it.
 
 `supports` lists `universal_mac`, `unstable_mac`, `ssh_alias`, `address` and
-`hostname` matches. `contradictions` lists an identifier recorded on another device,
+`hostname` matches. Hostnames recorded only as model inference are ignored.
+`contradictions` lists an identifier recorded on another device,
 an address assignment that ended before the observation, a different MAC at the
 address, a different hostname from the same inspection, or retirement. Each support
 points to stored `evidence`: its ID, batch, originating profile, scope, source,
@@ -233,8 +234,10 @@ actions, the preferred one first; `effect` says whether an action is `read_only`
 `collects`, `changes_inventory` or does nothing (`none`). The query runs none of
 them. It suggests only what the current profile's policy allows, and each action
 checks policy again when you request it. `leave_unresolved` is always available
-until the observation is established, and comes first when there is no supported
-candidate and no saved batch to apply.
+until the observation is established. It comes first when there is no supported
+candidate and no saved batch to apply, and when applying an SSH batch would record a
+new device although a stored one may be the same host. In that case, if you know the
+host, associate the alias with it before reconciling.
 
 Shortened synthetic answers. A pending ping reply with a universal MAC that is
 already recorded on one device:
