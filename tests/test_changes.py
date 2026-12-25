@@ -218,6 +218,145 @@ class ChangeReportTests(AtlasFixture):
         self.assertEqual((missing["baseline_basis"], missing["before"][0]["batch_id"]),
                          ("address_reply_only", baseline))
 
+    def end(self, mac, address, number):
+        """End one device's assignment as the operator would."""
+        row = self.store.connection.execute(
+            "SELECT a.id FROM addresses a JOIN interfaces i ON i.id=a.interface_id "
+            "WHERE i.mac_address=? AND a.address=? AND a.ended_at IS NULL", (mac, address)).fetchone()
+        core.end_address(self.store, row["id"], now=day(number))
+
+    def test_reply_at_an_already_ended_address_is_not_a_baseline_sighting(self):
+        self.ping(-4, [(MAC_C, IP_C)])
+        self.ping(-3, [(MAC_C, "192.0.2.31")])
+        self.end(MAC_C, IP_C, -2)
+        baseline = self.ping(0, [(None, IP_C)])
+        self.ping(5, [])
+        result = self.report(2, 7)
+        self.assertEqual(result["changes"], [])
+        scope = result["coverage"][0]
+        self.assertEqual((scope["comparison"], scope["baseline"]["selected_run"]["batch_id"],
+                          scope["not_observed_without_baseline_sighting"]), ("comparable", baseline, 1))
+
+    def test_reply_attribution_uses_the_assignment_open_when_it_was_observed(self):
+        self.raw["networks"]["lab"]["cidr"] = "192.0.2.0/25"
+        other_scope = config.validate_policy(self.raw, self.home)
+        moment = 0.001
+        # name: (identified at the reply address, assignment ended, sighted by the day 0 reply)
+        cases = {"open": (-4, None, True), "identified at the reply": (0, None, True),
+                 "identified just after": (moment, None, False), "identified later": (1, None, False),
+                 "ended before": (-4, -2, False), "ended at the reply": (-4, 0, False),
+                 "ended just after": (-4, moment, True), "ended by since": (-4, 2, True),
+                 "ended in window": (-4, 3, True)}
+        devices = {name: (f"00:11:22:33:55:{index:02x}", f"192.0.2.{40 + index}")
+                   for index, name in enumerate(cases)}
+        # A second open address keeps every device eligible for the day 5 absence decision.
+        self.ping(-5, [(mac, f"192.0.2.{80 + index}") for index, (mac, _) in enumerate(devices.values())],
+                  policy=other_scope)
+        self.ping(0, [(None, address) for _, address in devices.values()])
+        for at in sorted({evidence for evidence, _, _ in cases.values()}):
+            self.ping(at, [devices[name] for name, case in cases.items() if case[0] == at], policy=other_scope)
+        for name, (_, ended, _) in cases.items():
+            if ended is not None:
+                self.end(*devices[name], ended)
+        self.ping(5, [])
+        result = self.report(2, 7)
+        listed = {item["device_id"]: item["baseline_basis"] for item in result["changes"]
+                  if item["category"] == "not_observed"}
+        for name, (_, _, sighted) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(listed.get(self.owner(devices[name][0])), "address_reply_only" if sighted else None)
+        self.assertEqual({scope["scope_value"]: scope["not_observed_without_baseline_sighting"]
+                          for scope in result["coverage"]}, {"192.0.2.0/24": 4, "192.0.2.0/25": 0})
+
+    def test_each_source_first_record_is_reported_when_another_source_holds_the_value(self):
+        self.ping(0, [(MAC_A, IP_A)])
+        device = self.owner(MAC_A)
+        old = self.hostname(device, "steady", 0)
+        interface = self.store.connection.execute(
+            "SELECT id FROM interfaces WHERE device_id=?", (device,)).fetchone()[0]
+        with self.store.transaction():
+            # The same source repeating its value in another evidence class is not a new source.
+            core.append_fact(self.store, "device", device, "hostname", "steady", "ssh:lab-router", "observed",
+                             storage.timestamp(day(4)))
+        new = core.record_direct_fact(self.store, "device", device, "hostname", "steady", "ssh:second",
+                                      "ssh_response", now=day(5))
+        asserted = core.add_address(self.store, interface, IP_A, 32, now=day(5))
+        self.assertEqual(self.report(2, 4.5)["changes"], [])
+        result = self.report(2, 7, limit=1)
+        name = self.entry(result, "device_fact", device, "hostname")
+        self.assertEqual((name["change"], name["before"][0]["id"], name["conflicting_values"]),
+                         ("first_recorded_by_source", old, False))
+        # The new source's evidence is shown first, even when the page is too small for every source.
+        self.assertEqual((name["after"][0]["id"], name["after"][0]["source"], name["after_omitted_count"]),
+                         (new, "ssh:second", 2))
+        address = self.entry(self.report(2, 7), "address", device)
+        self.assertEqual((address["change"], address["after"][0]["assignment_id"], address["after"][0]["confidence"]),
+                         ("first_recorded_by_source", asserted, "user_supplied"))
+
+        # Repeats stay quiet. Ending one source's assignment is a change while the other still holds it.
+        core.record_direct_fact(self.store, "device", device, "hostname", "steady", "ssh:second", "ssh_response",
+                                now=day(8))
+        self.assertEqual(self.report(7, 9)["changes"], [])
+        core.end_address(self.store, asserted, now=day(10))
+        ended = self.entry(self.report(9, 11), "address", device)
+        self.assertEqual((ended["change"], ended["before"][0]["assignment_id"], ended["before"][0]["ended_at"]),
+                         ("changed", asserted, storage.timestamp(day(10))))
+        self.assertEqual([item["source"] for item in ended["after"]], ["ping"])
+
+    def test_change_bound_covers_ordinary_changes_and_absences_together(self):
+        self.week()
+        self.assertEqual(self.report(2, 7)["change_counts"]["not_observed"], 1)
+        params = {"view": "changes", "since": storage.timestamp(day(2)), "until": storage.timestamp(day(7))}
+        for bound, refused in ((6, False), (5, True)):
+            with self.subTest(bound=bound):
+                small = replace(self.policy, limits=replace(self.policy.limits, observations=bound))
+                result = json.loads(tools.Handlers(lambda small=small: small).query(params))
+                if refused:
+                    self.assertIn("exceeds limits.observations", result["error"])
+                else:
+                    self.assertEqual(result["total_count"], 6)
+
+    def test_late_commit_for_the_window_makes_a_continuation_stale(self):
+        ids = self.week()
+        query = tools.Handlers(lambda: self.policy).query
+        assignment = self.entry(self.report(2, 7), "address", ids["b"])["after"][0]["assignment_id"]
+        pending = []
+        commits = {
+            "operator or direct fact": lambda: self.hostname(ids["b"], "renamed", 6),
+            "stored run": lambda: pending.append(self.ping(6, [(MAC_A, IP_A)], apply=False)),
+            "applied run": lambda: self.apply(pending[0], 6),
+            "ended assignment": lambda: core.end_address(self.store, assignment, now=day(6))}
+        for name, commit in commits.items():
+            with self.subTest(commit=name):
+                following = self.report(2, 7, limit=1)["next_query"]
+                commit()
+                refused = json.loads(query(following))
+                self.assertTrue(refused.get("error", "").startswith("evidence_version: "), refused)
+                self.assertEqual(self.cli(["query", "--query-json", json.dumps(following)])[0], 2)
+
+        # Later evidence is outside the window, so the same continuation stays valid.
+        full, page = self.report(2, 7), self.report(2, 7, limit=1)
+        self.ping(8, [(MAC_A, IP_A), (MAC_C, IP_C)])
+        self.hostname(ids["a"], "after the window", 8)
+        seen = self.keys(page)
+        while page["next_query"]:
+            page = json.loads(query(page["next_query"]))
+            seen += self.keys(page)
+        self.assertEqual(seen, self.keys(full))
+
+    def test_continuation_never_exceeds_the_local_page_offset(self):
+        self.week()
+        small = replace(self.policy, limits=replace(self.policy.limits, page_offset=1))
+        query = tools.Handlers(lambda: small).query
+        first = self.report(2, 7, policy=small, limit=1)
+        self.assertIsNone(first["next_query_unavailable"])
+        last = json.loads(query(first["next_query"]))
+        self.assertEqual((last["offset"], last["has_more"], last["next_query"]), (1, True, None))
+        self.assertIn("limits.page_offset", last["next_query_unavailable"])
+        refused = json.loads(query({**first["next_query"], "offset": 2}))
+        self.assertTrue(refused["error"].startswith("offset: "), refused)
+        self.assertIsNone(self.report(2, 7)["next_query_unavailable"])
+
     def test_inspection_repeats_ended_address_and_new_device_relationship(self):
         interface = core.add_interface(self.store, self.device, "eth0", now=day(0))
         assignment = core.add_address(self.store, interface, IP_A, 24, now=day(0))
@@ -253,6 +392,9 @@ class ChangeReportTests(AtlasFixture):
         empty = config.validate_policy({}, self.home / "empty")
         result = self.report(2, 7, policy=empty)
         self.assertEqual((result["changes"], result["coverage"], result["baseline"]["status"]), ([], [], "none"))
+        stale = json.loads(tools.Handlers(lambda: empty).query(
+            {"view": "changes", **result["window"], "offset": 1, "evidence_version": "1-1-1-0"}))
+        self.assertTrue(stale["error"].startswith("evidence_version: "), stale)
         self.assertFalse(empty.database.exists())
 
     def test_repeated_history_beyond_the_change_bound_stays_within_a_short_deadline(self):

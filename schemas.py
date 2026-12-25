@@ -25,6 +25,9 @@ QUERY_SCHEMA = {
                 "Evidence observed at or before it is the baseline.")},
             "until": {"type": "string", "maxLength": 64, "description": (
                 "Changes view only: RFC3339 window end, default now. Follow next_query for later pages.")},
+            "evidence_version": {"type": "string", "maxLength": 128, "description": (
+                "Changes view only: copy unchanged from next_query. If refused, evidence for the window changed; "
+                "discard earlier pages and repeat from offset 0 without it.")},
             "batch_id": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
                          "description": ("Optional exact stored batch filter for unresolved/endpoints/topology views; "
                                          "foreign origin remains read-only knowledge.")},

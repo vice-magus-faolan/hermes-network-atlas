@@ -612,15 +612,20 @@ Shortened synthetic output for a renamed device:
 | --- | --- |
 | `device_presence` | `newly_observed`: first evidence is in the window and some is direct. `newly_recorded`: no direct evidence yet, only cached, operator or inferred. `first_direct_observation`: recorded earlier, first seen directly now. Its addresses and relationships are listed in this one entry. |
 | `not_observed` | A complete ping `run` did not see a device that the `baseline_run` of the same profile and exact scope did. |
-| `device_fact`, `interface_fact` | A source's latest value differs, or a value is recorded for the first time. |
-| `address`, `relationship` | A new address or relationship, or an address assignment an operator ended. |
+| `device_fact`, `interface_fact` | A source's latest value differs, or a source records a value for the first time. |
+| `address`, `relationship` | A source's first record of an address or relationship, or an address assignment an operator ended. |
+
+For the last two rows, `change` is `first_recorded` when nothing was recorded
+before, `first_recorded_by_source` when a further source now records only what
+another source already held, and `changed` otherwise.
 
 Read `confidence`, `qualified` and `source` on every item: operator assertions and
 inference are not observations. Each source is compared with itself, so repeated
 values and ageing are not changes. `also_recorded_on_device_ids` names other
 devices recorded at the same address; a reused address never merges devices.
-`baseline_basis: address_reply_only` means the baseline reply came from the
-device's known address without identifying the device.
+`baseline_basis: address_reply_only` means the baseline reply did not identify the
+device, but came from an address where direct evidence had already placed it and
+whose assignment was still open when the reply was observed.
 
 **Missing evidence is never reported as offline or deleted.** Check `baseline` and
 `coverage` before concluding that nothing changed. Each coverage row pairs one
@@ -650,11 +655,19 @@ Limits:
   report and part of the baseline in the next. A nonzero `late_applied_count` flags
   this: repeat with an earlier `since`.
 - `limit` pages both `changes` and `coverage`, and caps the evidence shown per entry;
-  `*_omitted_count` gives the rest. Follow `next_query` until it is null. It repeats
-  the resolved `until`, so later collection or reconciliation does not shift pages.
+  `*_omitted_count` gives the rest. Follow `next_query` unchanged until it is null.
+  It repeats the resolved `until`, so evidence recorded after that time does not
+  shift pages. Its `evidence_version` detects evidence for the window that was saved
+  between pages: the next page is then refused with an `evidence_version:` error.
+  Discard the earlier pages and repeat from offset 0 without `evidence_version`.
+  Raising `offset` by hand without it skips this check.
+- If `next_query` is null while `has_more` is true, `next_query_unavailable` says that
+  the next page is beyond `limits.page_offset`. The pages read so far are incomplete;
+  repeat from offset 0 with a larger `limit` or a narrower window.
 - The comparison reads all applied evidence up to `until`, so work grows with
-  history. More changes than `limits.observations`, a response over `output_bytes`,
-  or an exceeded operation deadline refuses instead of returning a partial answer.
+  history. More than `limits.observations` changes in total, including `not_observed`
+  entries, a response over `output_bytes`, or an exceeded operation deadline refuses
+  instead of returning a partial answer.
 
 ### Responses without identified devices
 

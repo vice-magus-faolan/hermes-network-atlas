@@ -104,26 +104,33 @@ def _states(items: str) -> str:
     return f"WITH items AS ({items}), before AS ({at('since')}), after AS ({at('until')})"
 
 
+def _require_bound(store: Store, count: int) -> None:
+    if count > store.policy.limits.observations:
+        raise RequestError("since/until: comparison exceeds limits.observations; choose a narrower window")
+
+
 def _rows(store: Store, sql: str, bindings: dict) -> list:
     store.check_deadline()
-    bound = store.policy.limits.observations
-    rows = store.connection.execute(sql + " LIMIT :bound", {**bindings, "bound": bound + 1}).fetchall()
-    if len(rows) > bound:
-        raise RequestError("since/until: comparison exceeds limits.observations; choose a narrower window")
+    rows = store.connection.execute(
+        sql + " LIMIT :bound", {**bindings, "bound": store.policy.limits.observations + 1}).fetchall()
+    _require_bound(store, len(rows))
     return rows
 
 
 def _changed(store: Store, window: dict) -> list[dict]:
     """Find changed units in SQL. A new device is one entry, not one per field."""
-    same = "{0}.category=a.category AND {0}.unit_id=a.unit_id AND {0}.field=a.field"
+    # Another source holding a value never hides this source's first record or
+    # ended assignment. One source repeating it in another class is no change.
+    same = ("{0}.category=a.category AND {0}.unit_id=a.unit_id AND {0}.field=a.field "
+            "AND {0}.source=a.source")
     sql = _states(_items(tuple(_BRANCHES))) + f""",
       known AS (SELECT device_id,MIN(observed_at) AS recorded,
         MIN(CASE WHEN confidence='observed' AND qualified=1 THEN observed_at END) AS observed
         FROM items GROUP BY device_id),
-      held AS (SELECT DISTINCT category,unit_id,field,fact FROM before),
+      held AS (SELECT DISTINCT category,unit_id,field,source,fact FROM before),
       units AS (
         SELECT a.category,a.device_id,a.unit_id,a.field FROM after a
-          LEFT JOIN before b ON {same.format('b')} AND b.member=a.member AND b.source=a.source
+          LEFT JOIN before b ON {same.format('b')} AND b.member=a.member
             AND b.confidence=a.confidence AND b.qualified=a.qualified
           LEFT JOIN held h ON {same.format('h')} AND h.fact=a.fact
           WHERE CASE WHEN b.id IS NULL THEN h.fact IS NULL ELSE b.fact<>a.fact END
@@ -186,8 +193,11 @@ def _comparison(baseline: dict | None, current: dict | None) -> str:
     return "comparable" if baseline and baseline["usable"] else "no_usable_baseline_run"
 
 
-def _not_observed(store: Store, window: dict, scopes: list[dict]) -> list[dict]:
-    """Reuse reconciliation's saved absence decision for the latest comparable ping run."""
+def _not_observed(store: Store, window: dict, scopes: list[dict], listed: int) -> list[dict]:
+    """Reuse reconciliation's saved absence decision for the latest comparable ping run.
+
+    One change bound covers the already listed changes and every scope's absences.
+    """
     entries = []
     for scope in scopes:
         if scope["collector"] != "ping" or scope["comparison"] != "comparable":
@@ -202,6 +212,7 @@ def _not_observed(store: Store, window: dict, scopes: list[dict]) -> list[dict]:
             entries.append({"category": "not_observed", "device_id": event["entity_id"], "unit_id": run,
                             "field": "not_observed_in_this_run", "scope": scope, "event": event,
                             "basis": basis, "sighting": sighting})
+            _require_bound(store, listed + len(entries))
     return entries
 
 
@@ -215,13 +226,16 @@ def _baseline_sighting(store: Store, window: dict, baseline: str, device: str) -
     if direct is not None:
         return "device_identified", _shown(direct, window)
     # A reply without a MAC never identifies its sender. It is comparable only
-    # because direct evidence had already placed this device at that address.
+    # because direct evidence had already placed this device at that address, and
+    # that assignment was still open, when the reply was observed. Later evidence
+    # or a later end says nothing about who held the address at that moment.
     reply = store.connection.execute(
         "SELECT r.* FROM observations r WHERE r.batch_id=:baseline AND r.entity_id IS NULL AND r.qualified=1 "
         "AND r.subject_kind='address' AND json_extract(r.subject_anchor,'$.kind')='unresolved' "
-        "AND json_extract(r.value_json,'$.address') IN (SELECT a.address FROM interfaces i "
-        "JOIN addresses a ON a.interface_id=i.id JOIN observations o ON o.subject_kind='address' AND o.entity_id=a.id "
-        "WHERE i.device_id=:subject AND o.qualified=1 AND o.observed_at<=:since AND " + _ADMITTED +
+        "AND EXISTS (SELECT 1 FROM addresses a JOIN interfaces i ON i.id=a.interface_id "
+        "JOIN observations o ON o.subject_kind='address' AND o.entity_id=a.id "
+        "WHERE a.address=json_extract(r.value_json,'$.address') AND i.device_id=:subject AND o.qualified=1 "
+        "AND o.observed_at<=r.observed_at AND (a.ended_at IS NULL OR a.ended_at>r.observed_at) AND " + _ADMITTED +
         ") ORDER BY r.observed_at DESC,r.id LIMIT 1", bindings).fetchone()
     return "address_reply_only", _shown(reply, window) if reply is not None else None
 
@@ -282,18 +296,28 @@ def _other_devices(store: Store, window: dict, row) -> list[str]:
     return [other["device_id"] for other in rows]
 
 
+def _change(records: dict[str, set], values: dict[str, set]) -> str:
+    """Separate a further source for values already held from a different value or an end."""
+    if not records["before"]:
+        return "first_recorded"
+    if records["before"] < records["after"] and values["before"] == values["after"]:
+        return "first_recorded_by_source"
+    return "changed"
+
+
 def _unit(store: Store, window: dict, key: dict, limit: int) -> dict:
-    """Show both ends of one changed unit, differing values first, with exact omissions."""
+    """Show both ends of one changed unit, differing records first, with exact omissions."""
     sides = {side: [row for row in rows if row["field"] == key["field"]]
              for side, rows in _side(store, window, key["category"], key["unit_id"]).items()}
     values = {side: {row["fact"] for row in rows} for side, rows in sides.items()}
-    result = {"change": "changed" if sides["before"] else "first_recorded", "field": key["field"]}
+    records = {side: {(row["source"], row["fact"]) for row in rows} for side, rows in sides.items()}
+    result = {"change": _change(records, values), "field": key["field"]}
     if key["category"] in {"interface_fact", "address"}:
         result["interface_id"] = key["unit_id"]
     if key["category"] in {"device_fact", "interface_fact"}:
         result["conflicting_values"] = len(values["after"]) > 1
     for side, other in (("before", "after"), ("after", "before")):
-        rows = sorted(sides[side], key=lambda row, other=other: row["fact"] in values[other])
+        rows = sorted(sides[side], key=lambda row, other=other: (row["source"], row["fact"]) in records[other])
         result[side] = [_present(store, window, key["category"], row) for row in rows[:limit]]
         result[side + "_omitted_count"] = max(0, len(rows) - limit)
     return result
@@ -353,10 +377,46 @@ def _baseline(store: Store | None, window: dict) -> dict:
                         "Entries are first evidence, not proof that the network changed.")}
 
 
+def _evidence_version(store: Store, window: dict) -> str:
+    """Identify everything stored for this window, without a write or a schema change.
+
+    A commit can still land behind a fixed end: its times are taken before its
+    write lock. These rows are append-only and an assignment ends once, so equal
+    counts at the same end mean the same evidence, and any late commit adds one.
+    """
+    store.check_deadline()
+    counts = store.connection.execute(
+        "SELECT (SELECT COUNT(*) FROM observations o WHERE " + _ADMITTED + "),"
+        "(SELECT COUNT(*) FROM batches WHERE ended_at<=:until),"
+        "(SELECT COUNT(*) FROM applications WHERE applied_at<=:until),"
+        "(SELECT COUNT(*) FROM addresses WHERE ended_at<=:until)", window).fetchone()
+    return "-".join(str(count) for count in counts)
+
+
+def _continuation(store: Store | None, params: dict, window: dict, version: str | None, more: bool) -> dict:
+    """Offer only a next page that this policy accepts and that detects late commits."""
+    following = params["offset"] + params["limit"]
+    if store is None or not more:
+        return {"next_query": None, "next_query_unavailable": None}
+    if following > store.policy.limits.page_offset:
+        return {"next_query": None, "next_query_unavailable": (
+            "limits.page_offset: more entries exist, but the next page is beyond this limit; "
+            "repeat from offset 0 with a larger limit or a narrower window")}
+    # Repeating the resolved end keeps later pages on the same window.
+    return {"next_query": {"view": "changes", **window, "limit": params["limit"], "offset": following,
+                           "evidence_version": version}, "next_query_unavailable": None}
+
+
 def _report(store: Store | None, params: dict, window: dict) -> dict:
     limit, offset = params["limit"], params["offset"]
+    version = _evidence_version(store, window) if store else None
+    if params.get("evidence_version", version) != version:
+        raise RequestError("evidence_version: stored evidence for this window changed since the first page; "
+                           "discard earlier pages and repeat from offset 0 without evidence_version")
     scopes = _scopes(store, window) if store else []
-    keys = _changed(store, window) + _not_observed(store, window, scopes) if store else []
+    keys = _changed(store, window) if store else []
+    if store:
+        keys += _not_observed(store, window, scopes, len(keys))
     keys.sort(key=lambda key: (CATEGORIES.index(key["category"]), key["device_id"], key["unit_id"], key["field"]))
     more = max(len(keys), len(scopes)) > offset + limit
     return {"view": "changes", "window": window, "baseline": _baseline(store, window),
@@ -367,8 +427,7 @@ def _report(store: Store | None, params: dict, window: dict) -> dict:
             "coverage": scopes[offset:offset + limit], "coverage_total_count": len(scopes),
             "comparison_counts": {name: sum(scope["comparison"] == name for scope in scopes) for name in COMPARISONS},
             "limit": limit, "offset": offset, "has_more": more,
-            # Repeating the resolved end keeps later pages on the same window.
-            "next_query": {"view": "changes", **window, "limit": limit, "offset": offset + limit} if more else None,
+            **_continuation(store, params, window, version, more),
             "discovery_performed": False,
             "reachability": "historical evidence only; current reachability not established"}
 

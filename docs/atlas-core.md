@@ -207,8 +207,10 @@ devices can coexist with positive response evidence. See the complete
 [evidence request, response and lineage contract](unresolved-evidence.md).
 
 `view=changes` compares stored evidence at the two ends of a time window, accepting
-only `since`, `until` and pagination. It reports a device as not observed only from
-reconciliation's saved absence event in a comparable complete ping run. See
+only `since`, `until`, pagination and the `evidence_version` that its `next_query`
+supplies to refuse a page after evidence for the window changed. It reports a
+device as not observed only from reconciliation's saved absence event in a
+comparable complete ping run. See
 [what changed since last week](operator-guide.md#what-changed-since-last-week).
 
     hermes network-atlas query --query-json '{"access_method":"ssh","limit":10}'
