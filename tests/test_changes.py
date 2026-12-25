@@ -440,6 +440,64 @@ class ChangeReportTests(AtlasFixture):
         # At exactly the stored width the same fractional end continues.
         self.assertEqual(len(self.pages(params, self.limited(27), clock=fraction)), 6)
 
+    def test_text_limit_advice_separates_a_larger_page_from_a_raised_limit(self):
+        self.week()
+        full = self.keys(self.report(2, 7))
+        params = {"view": "changes", "since": "2026-10-02T12:00:00Z"}
+        fraction, token = day(7) + timedelta(microseconds=123456), "123456789-12345-12345-1234"
+        for name, clock, version in (("until", fraction, None), ("evidence_version", day(7), token),
+                                     ("both", fraction, token)):
+            stored = patch.object(changes, "_evidence_version", return_value=version) if version else nullcontext()
+            with self.subTest(unfit=name), stored:
+                self.raw["limits"]["result_count"] = 5
+                small = self.limited(25)
+                first, = self.pages({**params, "limit": 1}, small, clock=clock)
+                # The largest page this policy accepts still leaves one of six changes out.
+                larger, = self.pages({**params, "limit": 5}, small, clock=clock)
+                self.assertEqual((larger["has_more"], larger["total_count"], len(larger["changes"]),
+                                  larger["next_query"]), (True, 6, 5, None))
+                refused = json.loads(tools.Handlers(lambda small=small: small).query({**params, "limit": 6}))
+                self.assertTrue(refused["error"].startswith("limit: "), refused)
+                advice = larger["next_query_unavailable"]
+                self.assertEqual(advice, first["next_query_unavailable"])
+                self.assertIn("repeat from offset 0", advice)
+                self.assertIn("raise limits.input_chars to fit the exact until and evidence_version", advice)
+                self.assertIn("A larger limit helps only if all changes and coverage fit one page "
+                              "within limits.result_count", advice)
+                self.assertEqual("whole-second until" in advice, name == "until")
+                self.assertEqual("changes the window" in advice, name == "until")
+
+                # A shorter end is enough for until alone, and it is a different window.
+                whole = self.pages({**params, "until": "2026-10-07T12:00:00Z", "limit": 5}, small, clock=clock)
+                self.assertEqual(whole[-1]["has_more"], name != "until")
+                self.assertEqual(whole[0]["window"] == larger["window"], clock == day(7))
+
+                # Raising the text limit completes the same window with the same page size.
+                pages = self.pages({**params, **larger["window"], "limit": 5}, self.limited(27), clock=clock)
+                self.assertEqual([page["has_more"] for page in pages], [True, False])
+                self.assertEqual([page["window"] for page in pages], [larger["window"]] * 2)
+                self.assertEqual([key for page in pages for key in self.keys(page)], full)
+
+                # A larger page is enough once the policy admits one that holds everything.
+                self.raw["limits"]["result_count"] = 6
+                only, = self.pages({**params, "limit": 6}, self.limited(25), clock=clock)
+                self.assertEqual((only["has_more"], only["next_query_unavailable"], self.keys(only)),
+                                 (False, None, full))
+
+    def test_text_limit_also_stops_a_page_that_leaves_out_only_coverage(self):
+        self.ping(0, [(MAC_A, IP_A)])
+        self.raw["networks"]["lab"]["cidr"] = "192.0.2.0/25"
+        self.ping(5, [(MAC_A, IP_A)], policy=config.validate_policy(self.raw, self.home))
+        small, clock = self.limited(25), day(7) + timedelta(microseconds=123456)
+        params = {"view": "changes", "since": "2026-10-02T12:00:00Z"}
+        part, = self.pages({**params, "limit": 1}, small, clock=clock)
+        self.assertEqual((part["total_count"], part["coverage_total_count"], len(part["coverage"]), part["has_more"]),
+                         (0, 2, 1, True))
+        self.assertIn("all changes and coverage", part["next_query_unavailable"])
+        whole, = self.pages({**params, "limit": 2}, small, clock=clock)
+        self.assertEqual((len(whole["coverage"]), whole["has_more"], whole["next_query_unavailable"]),
+                         (2, False, None))
+
     def test_inspection_repeats_ended_address_and_new_device_relationship(self):
         interface = core.add_interface(self.store, self.device, "eth0", now=day(0))
         assignment = core.add_address(self.store, interface, IP_A, 24, now=day(0))

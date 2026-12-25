@@ -420,10 +420,13 @@ def _continuation(store: Store | None, params: dict, window: dict, version: str 
              "evidence_version": version}
     unfit = [key for key, text in texts.items() if len(text) > maximum]
     if unfit:
-        shorter_end = "an explicit whole-second until, " if unfit == ["until"] else ""
+        shorter_end = (" An explicit whole-second until that fits also works, but changes the window."
+                       if unfit == ["until"] else "")
         return {"next_query": None, "next_query_unavailable": (
             f"limits.input_chars: more entries exist, but the exact {' and '.join(unfit)} for the next page would "
-            f"exceed this limit; repeat from offset 0 with {shorter_end}a larger limit or a raised limits.input_chars")}
+            "exceed this limit; repeat from offset 0. To keep this window, copy its since and until and raise "
+            "limits.input_chars to fit the exact until and evidence_version. A larger limit helps only if all "
+            f"changes and coverage fit one page within limits.result_count.{shorter_end}")}
     return {"next_query": {"view": "changes", **texts, "limit": params["limit"], "offset": following},
             "next_query_unavailable": None}
 

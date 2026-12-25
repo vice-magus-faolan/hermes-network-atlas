@@ -669,9 +669,13 @@ Limits:
   - `limits.page_offset`: the next page is beyond it. Repeat from offset 0 with a
     larger `limit` or a narrower window.
   - `limits.input_chars`: the exact `until` or `evidence_version` is too long for it,
-    such as a defaulted `until` with a fraction of a second. Repeat from offset 0 with
-    a larger `limit`, or raise `limits.input_chars`. If only `until` is too long, an
-    explicit whole-second time also works if it fits.
+    such as a defaulted `until` with a fraction of a second. Repeat from offset 0. To
+    keep the same window, copy `since` and `until` from `window` and raise
+    `limits.input_chars` to fit both the exact `until` and `evidence_version`; times
+    in `window` are 27 characters. A larger `limit` helps only if all `changes` and
+    `coverage` then fit one page, and it cannot exceed `limits.result_count`. If only
+    `until` is too long, an explicit whole-second time that fits also works, but it
+    changes the window.
 - The comparison reads all applied evidence up to `until`, so work grows with
   history. More than `limits.observations` changes in total, including `not_observed`
   entries, a response over `output_bytes`, or an exceeded operation deadline refuses
