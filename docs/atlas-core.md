@@ -198,8 +198,11 @@ keep their separate provenance and semantics.
 
 `view=unresolved` is a separate original-evidence page, accepting only exact
 address, optional batch_id and pagination, or `summary=true` for compact current
-uncertainty in one required batch. It does not require a canonical ID.
-It includes original resolved history with explicit application/identity lineage,
+uncertainty in one required batch. It does not require a canonical ID. With only
+`evidence_id` it also explains which stored devices that one observation could
+belong to, as inference that never links them; see
+[which device could this be](unresolved-evidence.md#which-device-could-this-be).
+The page includes original resolved history with explicit application/identity lineage,
 not a naive NULL-entity unresolved predicate. Qualified historical responses,
 unqualified caches, freshness, origin/policy_context and batch/probe coverage stay
 visible; shared foreign knowledge never transfers authority. Zero canonical

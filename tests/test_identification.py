@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Synthetic "which device could this be?" answers through the real tool and CLI paths."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+import importlib
+import json
+from unittest.mock import patch
+
+from helpers import load_package
+from test_core import AtlasFixture, NOW
+
+load_package()
+batches = importlib.import_module("atlas_test_plugin.batches")
+config = importlib.import_module("atlas_test_plugin.config")
+core = importlib.import_module("atlas_test_plugin.core")
+reconcile = importlib.import_module("atlas_test_plugin.reconcile")
+storage = importlib.import_module("atlas_test_plugin.storage")
+tools = importlib.import_module("atlas_test_plugin.tools")
+
+MAC_A, MAC_B, MAC_C = ("00:11:22:33:44:0a", "00:11:22:33:44:0b", "00:11:22:33:44:0c")
+PRIVATE_MAC = "02:11:22:33:44:0d"
+IP_A, IP_B = "192.0.2.10", "192.0.2.20"
+ALIAS = "lab-router"
+
+
+def day(number):
+    return NOW + timedelta(days=number)
+
+
+class IdentificationTests(AtlasFixture):
+    def ping(self, number, mac, address, *, apply=False, policy=None):
+        """Store one synthetic reply; a None MAC is an address-only response."""
+        policy, at = policy or self.policy, storage.timestamp(day(number))
+        anchor = batches.Anchor("mac", mac) if mac else batches.Anchor("unresolved", "ip_only")
+        found = batches.Observation("address", anchor, "assignment", (("address", address), ("prefix_length", 32)), at)
+        probe = batches.Probe("ping_0", "success", at, at, "exact_network", "192.0.2.0/24", "ping_response",
+                              observations=(found,))
+        with storage.Store(policy, writable=True) as store:
+            batch = batches.store_batch(store, "ping", "lab", at, at, "complete", (probe,))
+        if apply:
+            self.apply(batch, number)
+        return batch
+
+    def names(self, number, *interfaces, mac=MAC_A):
+        """Store one local collection naming each interface with the same MAC."""
+        at = storage.timestamp(day(number))
+        found = tuple(batches.Observation("interface", batches.Anchor("mac", mac), "name", name, at)
+                      for name in interfaces)
+        return batches.store_batch(self.store, "local_passive", "lab", at, at, "complete", (batches.Probe(
+            "interfaces", "success", at, at, "local_host", "192.0.2.0/24", "local_interface", observations=found),))
+
+    def ssh(self, number, *, hostname=None, mac=None):
+        """Store one synthetic inspection of the authorized alias."""
+        at, anchor = storage.timestamp(day(number)), batches.Anchor("alias", ALIAS, str(self.home))
+        found = [batches.Observation("device", anchor, "ssh_alias", ALIAS, at)]
+        if hostname:
+            found.append(batches.Observation("device", anchor, "hostname", hostname, at))
+        if mac:
+            found.append(batches.Observation("interface", batches.Anchor("mac", mac), "name", "eth0", at))
+        return batches.store_batch(self.store, "ssh", ALIAS, at, at, "complete", (batches.Probe(
+            "ssh_inventory", "success", at, at, "exact_target", ALIAS, "ssh_response", observations=tuple(found)),))
+
+    def apply(self, batch, number):
+        return reconcile.reconcile(self.policy, {"batch_id": batch}, now=day(number))
+
+    def known(self, name, *, mac=None, address=None, number=0):
+        """Record a device the way an operator does; return its device and assignment IDs."""
+        device = core.create_device(self.store, name, now=day(number))["device_id"]
+        interface = core.add_interface(self.store, device, "eth0", mac, now=day(number))
+        assignment = core.add_address(self.store, interface, address, 24, now=day(number)) if address else None
+        return device, assignment
+
+    def owner(self, mac):
+        return self.store.connection.execute(
+            "SELECT device_id FROM interfaces WHERE mac_address=?", (mac,)).fetchone()[0]
+
+    def original(self, batch, field="assignment"):
+        return self.store.connection.execute(
+            "SELECT id FROM observations WHERE batch_id=? AND entity_id IS NULL AND field=? ORDER BY id",
+            (batch, field)).fetchone()[0]
+
+    def read(self, params, *, policy=None):
+        """Use the registered tool handler, proving no store change or transport."""
+        before = list(self.store.connection.iterdump())
+        with patch("subprocess.Popen") as spawn, patch("socket.socket") as socket:
+            result = json.loads(tools.Handlers(lambda: policy or self.policy).query({"view": "unresolved", **params}))
+        spawn.assert_not_called()
+        socket.assert_not_called()
+        self.assertEqual(list(self.store.connection.iterdump()), before)
+        return result
+
+    def explain(self, batch, field="assignment", **options):
+        """Return the answer after checking that the historical item itself is unchanged."""
+        evidence_id = self.original(batch, field)
+        result = self.read({"evidence_id": evidence_id}, **options)
+        listed = {row["id"]: row for row in self.read({"batch_id": batch}, **options)["evidence"]}
+        self.assertEqual(result["evidence"], [listed[evidence_id]])
+        answer = result["identification"]
+        if answer["status"] != "established":
+            self.assertIsNone(answer["established"])
+            self.assertFalse(any(entry["established"] for entry in answer["candidates"]))
+            self.assertIn("leave_unresolved", self.actions(answer))
+            self.assertTrue(answer["missing"])
+        return answer
+
+    def actions(self, answer):
+        return [entry["action"] for entry in answer["next_actions"]]
+
+    def needs(self, answer):
+        return [entry["need"] for entry in answer["missing"]]
+
+    def judged(self, answer):
+        """Condense candidates to device: (assessment, support signals, contradiction reasons)."""
+        return {entry["device_id"]: (entry["assessment"], [item["signal"] for item in entry["supports"]],
+                                     [item["reason"] for item in entry["contradictions"]])
+                for entry in answer["candidates"]}
+
+    def test_corroborated_match_then_separate_reconciliation_keeps_provenance(self):
+        baseline = self.ping(0, MAC_A, IP_A, apply=True)
+        device = self.owner(MAC_A)
+        batch = self.ping(5, MAC_A, IP_A)
+        # The existing view reports only an address coincidence and a pending state.
+        listed = self.read({"batch_id": batch})
+        self.assertNotIn("identification", listed)
+        self.assertEqual((listed["evidence"][0]["identity_state"], listed["evidence"][0]["identity_reason"],
+                          listed["evidence"][0]["current_address_candidate_device_ids"]),
+                         ("never_reconciled", None, [device]))
+
+        answer = self.explain(batch)
+        self.assertEqual(answer["status"], "supported_candidate")
+        self.assertIn("nothing is linked", answer["meaning"])
+        self.assertEqual(self.judged(answer), {device: ("meets_identity_rule", ["universal_mac", "address"], [])})
+        for support in answer["candidates"][0]["supports"]:
+            row = self.store.connection.execute(
+                "SELECT * FROM observations WHERE id=?", (support["evidence"]["evidence_id"],)).fetchone()
+            self.assertEqual((row["batch_id"], support["evidence"]["batch_id"]), (baseline, baseline))
+            self.assertEqual(support["evidence"]["observed_at"], storage.timestamp(day(0)))
+        self.assertEqual(answer["candidates"][0]["supports"][1]["timing"], "last_recorded_before_observation")
+        self.assertEqual(self.needs(answer), ["reconciliation"])
+        self.assertEqual(self.actions(answer), ["reconcile_batch", "leave_unresolved"])
+        code, shown = self.cli(["query", "--query-json", json.dumps(
+            {"view": "unresolved", "evidence_id": self.original(batch)})])
+        self.assertEqual((code, shown["identification"]), (0, answer))
+
+        # Only the separate, existing write path establishes the link.
+        action = answer["next_actions"][0]
+        self.assertEqual((action["tool"], action["parameters"]), ("network_reconcile", {"batch_id": batch}))
+        applied = json.loads(tools.Handlers(lambda: self.policy).reconcile(action["parameters"]))
+        answer = self.explain(batch)
+        self.assertEqual((answer["status"], answer["candidates"], self.actions(answer)),
+                         ("established", [], ["read_device"]))
+        self.assertEqual((answer["established"]["device_id"], answer["established"]["application"]["id"],
+                          answer["established"]["contradictions"]), (device, applied["id"], []))
+
+    def test_later_resolution_leaves_the_original_outcome_and_shows_current_conflicts(self):
+        first = self.names(0, "eth0", "br0")
+        self.apply(first, 0)
+        answer = self.explain(first, "name")
+        self.assertEqual((answer["status"], self.needs(answer), self.actions(answer)),
+                         ("no_candidate", ["unique_interface"], ["leave_unresolved"]))
+        saved = self.read({"batch_id": first})["evidence"][0]
+
+        later = self.names(1, "eth0")
+        device = self.apply(later, 1)["new"][0]
+        answer = self.explain(first, "name")
+        self.assertEqual((answer["established"]["device_id"], answer["established"]["identity_state"],
+                          answer["established"]["application"]["batch_id"], answer["established"]["contradictions"]),
+                         (device, "subsequently_resolved", later, []))
+        item = self.read({"evidence_id": saved["id"]})["evidence"][0]
+        for key in ("value", "observed_at", "batch", "probe", "application", "identity_reason"):
+            self.assertEqual(item[key], saved[key])
+        self.assertEqual((item["identity_reason"], item["resolved_device_ids"]), ("no_unique_stable_interface", []))
+
+        # A collision recorded afterwards is current state, not a rewrite of the saved link.
+        other, _ = self.known("Synthetic clone", mac=MAC_A, number=2)
+        answer = self.explain(first, "name")
+        self.assertEqual((answer["status"], answer["established"]["device_id"]), ("established", device))
+        self.assertEqual([(entry["reason"], entry["device_ids"]) for entry in answer["established"]["contradictions"]],
+                         [("universal_mac_on_other_device", [other])])
+
+    def test_conflicting_candidates_stay_uncertain(self):
+        first, _ = self.known("First", mac=MAC_A, address=IP_A)
+        second, _ = self.known("Second", mac=MAC_B, address=IP_A)
+        reply = self.ping(5, None, IP_A, apply=True)
+        answer = self.explain(reply)
+        self.assertEqual(answer["status"], "no_safe_match")
+        self.assertEqual(self.judged(answer), dict.fromkeys(
+            (first, second), ("contradicted", ["address"], ["address_on_other_device"])))
+        self.assertEqual(self.actions(answer),
+                         ["leave_unresolved", "review_address_assignments", "collect_neighbor_macs"])
+        self.assertEqual({entry["current"]["name"] for entry in answer["candidates"]}, {"First", "Second"})
+
+        third, _ = self.known("Third", mac=MAC_A)
+        answer = self.explain(self.ping(6, MAC_A, IP_B, apply=True))
+        self.assertEqual((answer["status"], self.needs(answer)), ("no_safe_match", ["unique_interface"]))
+        self.assertEqual(self.judged(answer), dict.fromkeys(
+            (first, third), ("contradicted", ["universal_mac"], ["universal_mac_on_other_device"])))
+
+    def test_reused_address_separates_former_and_current_holders(self):
+        former, assignment = self.known("Former", mac=MAC_A, address=IP_A)
+        before = self.ping(1, None, IP_A, apply=True)
+        core.end_address(self.store, assignment, now=day(2))
+        current, _ = self.known("Current", mac=MAC_B, address=IP_A, number=3)
+        after = self.ping(4, None, IP_A, apply=True)
+
+        answer = self.explain(after)
+        self.assertEqual(answer["status"], "no_safe_match")
+        self.assertEqual(self.judged(answer), {
+            current: ("weak", ["address"], []),
+            former: ("contradicted", [], ["address_on_other_device", "address_ended_before_observation"])})
+        self.assertEqual([entry["current"]["holds_observed_address"] for entry in answer["candidates"]], [True, False])
+        self.assertEqual(answer["candidates"][1]["contradictions"][1]["ended_at"], storage.timestamp(day(2)))
+
+        # The older reply is not handed to today's holder.
+        answer = self.explain(before)
+        self.assertEqual(answer["status"], "no_safe_match")
+        timing = {entry["device_id"]: (entry["supports"][0]["timing"], entry["current"]["holds_observed_address"])
+                  for entry in answer["candidates"]}
+        self.assertEqual(timing, {former: ("last_recorded_before_observation", False),
+                                  current: ("first_recorded_after_observation", True)})
+
+        # A newcomer's own MAC counts against the holder instead of joining it.
+        answer = self.explain(self.ping(5, MAC_C, IP_A))
+        self.assertEqual(self.judged(answer)[current], ("contradicted", ["address"], ["different_mac"]))
+        self.assertIn("new device", answer["next_actions"][0]["why"])
+
+    def test_weak_identifiers_never_single_out_a_device(self):
+        by_address, _ = self.known("Address only", mac=MAC_A, address=IP_A)
+        answer = self.explain(self.ping(1, None, IP_A))
+        self.assertEqual((answer["status"], self.judged(answer)),
+                         ("no_safe_match", {by_address: ("weak", ["address"], [])}))
+        self.assertEqual((self.needs(answer), self.actions(answer)),
+                         (["universal_mac"], ["leave_unresolved", "collect_neighbor_macs"]))
+
+        by_mac, _ = self.known("Private MAC only", mac=PRIVATE_MAC)
+        answer = self.explain(self.ping(1, PRIVATE_MAC, IP_B))
+        self.assertEqual((answer["status"], self.judged(answer), self.actions(answer)),
+                         ("no_safe_match", {by_mac: ("weak", ["unstable_mac"], [])}, ["leave_unresolved"]))
+
+        self.update("hostname", "shared-name", now=day(0))
+        answer = self.explain(self.ssh(1, hostname="shared-name"), "hostname")
+        self.assertEqual((answer["status"], self.judged(answer)),
+                         ("no_safe_match", {self.device: ("weak", ["hostname"], [])}))
+        self.assertIn("new device", answer["next_actions"][0]["why"])
+
+    def test_agreeing_weak_identifiers_are_supported_but_reconciliation_still_refuses(self):
+        device, _ = self.known("Phone", mac=PRIVATE_MAC, address=IP_A)
+        batch = self.ping(1, PRIVATE_MAC, IP_A)
+        answer = self.explain(batch)
+        self.assertEqual((answer["status"], self.judged(answer)),
+                         ("supported_candidate", {device: ("corroborated", ["unstable_mac", "address"], [])}))
+        self.assertEqual((self.needs(answer), self.actions(answer)), (["universal_mac"], ["leave_unresolved"]))
+        self.assertEqual(self.apply(batch, 1)["unresolved_total_count"], 1)
+        self.assertEqual(self.explain(batch)["candidates"], answer["candidates"])
+
+    def test_no_stored_match_is_not_a_new_device_claim(self):
+        answer = self.explain(self.ping(1, None, IP_B, apply=True))
+        self.assertEqual((answer["status"], answer["candidates"]), ("no_candidate", []))
+        self.assertIn("does not prove", answer["meaning"])
+        self.assertEqual(self.actions(answer), ["leave_unresolved", "collect_neighbor_macs"])
+
+    def test_inspection_alias_conflicts_and_retirement(self):
+        self.update("ssh_alias", ALIAS, now=day(0))
+        other, _ = self.known("Other", mac=MAC_A)
+        # The alias names one device and the MAC another.
+        answer = self.explain(self.ssh(1, mac=MAC_A), "name")
+        self.assertEqual((answer["status"], self.needs(answer)), ("no_safe_match", ["consistent_identity"]))
+        self.assertEqual(self.judged(answer), {
+            self.device: ("contradicted", ["ssh_alias"], ["universal_mac_on_other_device"]),
+            other: ("contradicted", ["universal_mac"], ["ssh_alias_on_other_device"])})
+        inspect, = [entry for entry in answer["next_actions"] if entry["action"] == "inspect_candidate"]
+        self.assertEqual((inspect["parameters"], inspect["effect"]), ({"target": self.device}, "collects"))
+
+        self.update("ssh_alias", ALIAS, device=other, now=day(2))
+        self.update("hostname", "alpha", now=day(2))
+        self.update("hostname", "beta", device=other, now=day(2))
+        self.update("retired", True, device=other, now=day(2))
+        answer = self.explain(self.ssh(3, hostname="alpha"), "hostname")
+        self.assertEqual((answer["status"], self.needs(answer)), ("no_safe_match", ["unique_ssh_alias"]))
+        self.assertEqual(self.judged(answer), {
+            self.device: ("contradicted", ["ssh_alias", "hostname"], ["ssh_alias_on_other_device"]),
+            other: ("contradicted", ["ssh_alias"],
+                    ["ssh_alias_on_other_device", "different_hostname", "device_retired"])})
+        self.assertNotIn("reconcile_batch", self.actions(answer))
+
+    def test_rule_prediction_matches_what_reconciliation_then_does(self):
+        self.update("ssh_alias", ALIAS, now=day(0))
+        self.known("Unique", mac=MAC_A, address=IP_A)
+        for name in ("Clone one", "Clone two"):
+            self.known(name, mac=MAC_B)
+        self.known("Phone", mac=PRIVATE_MAC, address=IP_B)
+        cases = ((self.ping(1, MAC_A, IP_B), "assignment"), (self.ping(1, MAC_B, IP_A), "assignment"),
+                 (self.ping(1, PRIVATE_MAC, IP_B), "assignment"), (self.ping(1, None, IP_A), "assignment"),
+                 (self.names(1, "eth0", "br0"), "name"), (self.names(1, "eth0"), "name"),
+                 (self.ssh(1, hostname="router"), "hostname"), (self.ssh(1, mac=MAC_A), "name"),
+                 (self.ssh(1, mac=MAC_C), "name"))
+        outcomes = []
+        for batch, field in cases:
+            with self.subTest(batch=batch, field=field):
+                answer = self.explain(batch, field)
+                named = [entry["device_id"] for entry in answer["candidates"]
+                         if entry["assessment"] == "meets_identity_rule"]
+                self.assertEqual("reconcile_batch" in self.actions(answer), bool(named))
+                self.apply(batch, 1)
+                after = self.explain(batch, field)
+                self.assertEqual([after["established"]["device_id"]] if after["established"] else [], named)
+                outcomes.append(bool(named))
+        self.assertEqual(outcomes, [True, False, False, False, False, True, True, False, True])
+
+    def test_shared_profile_reads_the_explanation_without_gaining_authority(self):
+        self.ping(0, MAC_A, IP_A, apply=True)
+        pending, reply = self.ping(1, MAC_A, IP_A), self.ping(1, None, IP_A)
+        local = self.explain(pending)
+        shared = config.validate_policy(
+            {**self.raw, "store": {"shared_sqlite_path": str(self.policy.database)}}, self.home / "second")
+        foreign = self.explain(pending, policy=shared)
+        self.assertEqual(foreign["candidates"], local["candidates"])
+        self.assertEqual(self.actions(foreign), ["leave_unresolved"])
+        self.assertEqual(self.actions(self.explain(reply, policy=shared)), ["leave_unresolved"])
+        # Revoking the local grants removes the matching suggestions, not the answer.
+        revoked = self.explain(pending, policy=replace(self.policy, networks=()))
+        self.assertEqual((revoked["status"], self.actions(revoked)), ("supported_candidate", ["leave_unresolved"]))
+
+        separate = config.validate_policy(self.raw, self.home / "separate")
+        refused = self.read({"evidence_id": self.original(pending)}, policy=separate)
+        self.assertTrue(refused["error"].startswith("evidence_id: "))
+        self.assertNotIn(str(self.home), json.dumps(refused))
+        self.assertFalse(separate.database.exists())
+
+    def test_invalid_selections_and_bounds_are_refused(self):
+        batch = self.ping(0, MAC_A, IP_A, apply=True)
+        evidence_id = self.original(batch)
+        copy = self.store.connection.execute("SELECT observation_id FROM addresses").fetchone()[0]
+        for params in ({"evidence_id": copy}, {"evidence_id": "unknown"}, {"evidence_id": "x' OR 1=1"},
+                       {"evidence_id": None}, {"evidence_id": evidence_id, "batch_id": batch},
+                       {"evidence_id": evidence_id, "limit": 1}, {"evidence_id": evidence_id, "summary": False}):
+            with self.subTest(params=params):
+                self.assertTrue(self.read(params)["error"].startswith("evidence_id: "))
+        for view in ("devices", "history", "status", "topology", "changes"):
+            self.assertIn("error", self.read({"view": view, "evidence_id": evidence_id}))
+        at = storage.timestamp(day(1))
+        peer = batches.Observation("neighbor", batches.Anchor("alias", ALIAS, str(self.home)), "cache",
+                                   (("dst", IP_B), ("lladdr", MAC_B), ("dev", "eth0"), ("state", "REACHABLE")), at)
+        topology = batches.store_batch(self.store, "ssh", ALIAS, at, at, "complete", (batches.Probe(
+            "ssh_neigh", "success", at, at, "exact_target", ALIAS, "ssh_response", observations=(peer,)),))
+        self.assertIn("view=topology", self.read({"evidence_id": self.original(topology, "cache")})["error"])
+
+        self.known("Second", mac=MAC_B, address=IP_A)
+        reply = self.original(self.ping(1, None, IP_A))
+        for limits in ({"result_count": 1}, {"output_bytes": 512}):
+            small = replace(self.policy, limits=replace(self.policy.limits, **limits))
+            with self.subTest(limits=limits):
+                self.assertIn("bounds", self.read({"evidence_id": reply}, policy=small)["error"])
+
+    def test_unrelated_history_does_not_consume_the_answer_bounds(self):
+        with self.store.transaction():
+            for number in range(5000):
+                device = storage.identifier()
+                self.store.connection.execute("INSERT INTO devices(id,created_at) VALUES (?,?)",
+                                              (device, storage.timestamp(day(0))))
+                core.append_fact(self.store, "device", device, "hostname", f"host-{number}", "ssh:lab-router",
+                                 "observed", storage.timestamp(day(0)), qualified=True, evidence_kind="ssh_response")
+        self.update("hostname", "wanted", now=day(0))
+        batch = self.ssh(1, hostname="wanted")
+        short = replace(self.policy, limits=replace(
+            self.policy.limits, operation_timeout_seconds=5, result_count=5, observations=50))
+        result = self.read({"evidence_id": self.original(batch, "hostname")}, policy=short)
+        self.assertEqual([entry["device_id"] for entry in result["identification"]["candidates"]], [self.device])
+        self.assertLess(len(json.dumps(result)), 8192)

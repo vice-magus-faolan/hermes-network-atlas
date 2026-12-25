@@ -21,7 +21,7 @@ from .changes import query_changes
 
 QUERY_KEYS = {"view", "device_id", "name", "address", "device_type", "status", "access_method",
               "relationship", "related_to", "text", "limit", "offset", "batch_id", "summary", "since", "until",
-              "evidence_version"}
+              "evidence_version", "evidence_id"}
 STATUSES = ("known", "observed", "stale", "retired", "unknown")
 
 
@@ -38,7 +38,7 @@ def validate_query(params: object, policy: Policy) -> dict:
     _enum(result, "status", STATUSES)
     _enum(result, "access_method", ("ssh",))
     _enum(result, "relationship", RELATION_TYPES)
-    for key in ("device_id", "related_to", "batch_id"):
+    for key in ("device_id", "related_to", "batch_id", "evidence_id"):
         if key in result and re.fullmatch(NAME_PATTERN, result[key]) is None:
             raise RequestError(f"{key}: stable atlas reference required")
     if "address" in result:
@@ -56,15 +56,17 @@ def validate_query(params: object, policy: Policy) -> dict:
 def _validate_view(params: dict) -> None:
     view = params.get("view", "devices")
     allowed = {"status": {"view"}, "history": {"view", "device_id", "limit", "offset"},
-               "unresolved": {"view", "address", "batch_id", "limit", "offset", "summary"},
+               "unresolved": {"view", "address", "batch_id", "limit", "offset", "summary", "evidence_id"},
                "endpoints": {"view", "address", "batch_id", "limit", "offset"},
                "topology": {"view", "address", "batch_id", "limit", "offset"},
                "changes": {"view", "since", "until", "limit", "offset", "evidence_version"},
-               "devices": QUERY_KEYS - {"batch_id", "summary", "since", "until", "evidence_version"}}
+               "devices": QUERY_KEYS - {"batch_id", "summary", "since", "until", "evidence_version", "evidence_id"}}
     if not set(params) <= allowed[view]:
         raise RequestError("view: use only filters supported by the selected query view")
     if params.get("view") == "history" and "device_id" not in params:
         raise RequestError("device_id: history view requires an existing device ID")
+    if "evidence_id" in params and set(params) != {"view", "evidence_id"}:
+        raise RequestError("evidence_id: explain one observation without other filters")
     if "summary" in params and type(params["summary"]) is not bool:
         raise RequestError("summary: boolean required")
     if params.get("summary") and ("batch_id" not in params or params.get("offset", 0)):
