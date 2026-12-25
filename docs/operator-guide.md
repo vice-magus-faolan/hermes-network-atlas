@@ -588,6 +588,99 @@ and `limit`, increasing `offset` (for example 10 after offset 0
 with limit 10). Local policy can lower pagination ceilings. Oversized entity
 evidence refuses rather than hiding conflicts; use paginated history for detail.
 
+### What changed since last week
+
+Compare stored evidence at two times across the whole inventory. This reads saved
+evidence only; it collects and changes nothing:
+
+```sh
+hermes -p PROFILE network-atlas query --query-json '{"view":"changes","since":"2026-10-02T12:00:00Z","until":"2026-10-07T12:00:00Z","limit":20}'
+```
+
+`since` is required. `until` defaults to now and cannot be in the future. Both need
+a timezone. The baseline is the latest applied evidence observed at or before
+`since`; changes are evidence observed after it, up to and including `until`.
+Shortened synthetic output for a renamed device:
+
+```json
+{"category": "device_fact", "device_id": "DEVICE_ID", "change": "changed", "field": "hostname",
+ "before": [{"id": "EVIDENCE_ID", "value": "old-name", "confidence": "observed", "observed_at": "2026-09-30T12:00:00.000000Z"}],
+ "after": [{"id": "EVIDENCE_ID", "value": "new-name", "confidence": "observed", "observed_at": "2026-10-05T12:00:00.000000Z"}]}
+```
+
+| `category` | Meaning |
+| --- | --- |
+| `device_presence` | `newly_observed`: first evidence is in the window and some is direct. `newly_recorded`: no direct evidence yet, only cached, operator or inferred. `first_direct_observation`: recorded earlier, first seen directly now. Its addresses and relationships are listed in this one entry. |
+| `not_observed` | A complete ping `run` did not see a device that the `baseline_run` of the same profile and exact scope did. |
+| `device_fact`, `interface_fact` | A source's latest value differs, or a source records a value for the first time. |
+| `address`, `relationship` | A source's first record of an address or relationship, or an address assignment an operator ended. |
+
+For the last two rows, `change` is `first_recorded` when nothing was recorded
+before, `first_recorded_by_source` when a further source now records only what
+another source already held, and `changed` otherwise.
+
+Read `confidence`, `qualified` and `source` on every item: operator assertions and
+inference are not observations. Each source is compared with itself, so repeated
+values and ageing are not changes. `also_recorded_on_device_ids` names other
+devices recorded at the same address; a reused address never merges devices.
+`baseline_basis: address_reply_only` means the baseline reply did not identify the
+device, but came from an address where direct evidence had already placed it and
+whose assignment was still open when the reply was observed.
+
+**Missing evidence is never reported as offline or deleted.** Check `baseline` and
+`coverage` before concluding that nothing changed. Each coverage row pairs one
+profile, collector and exact scope:
+
+- `comparable`: complete applied runs exist on both sides. Only `ping` runs can
+  support `not_observed`.
+- `no_usable_baseline_run`: no complete applied run ended by `since`, for example
+  after the scope's CIDR changed. First evidence may not be a change.
+- `no_usable_window_run`: runs were partial, failed, unapplied, or started before
+  `since`. The counts beside `selected_run` say which.
+- `not_checked_in_window`: no run ended inside the window.
+
+`selected_run` is the latest usable run on that side, or the latest run if none is
+usable. `not_observed_without_baseline_sighting` counts devices the window run
+missed but the baseline run had not seen either; they are not listed.
+
+Limits:
+
+- Only the two ends are compared. A value that changed and changed back is not
+  listed; use `view=history` for one device.
+- Relationships that later evidence no longer supports are not listed as removed.
+  Use `view=topology` for current support. TCP/UDP endpoint results and unidentified
+  responses have their own views.
+- Evidence counts only once its run is applied, and is placed by when it was
+  observed. A run applied after an earlier report's `until` is missing from that
+  report and part of the baseline in the next. A nonzero `late_applied_count` flags
+  this: repeat with an earlier `since`.
+- `limit` pages both `changes` and `coverage`, and caps the evidence shown per entry;
+  `*_omitted_count` gives the rest. Follow `next_query` unchanged until it is null.
+  It repeats the resolved `until`, so evidence recorded after that time does not
+  shift pages. Its `evidence_version` detects evidence for the window that was saved
+  between pages: the next page is then refused with an `evidence_version:` error.
+  Discard the earlier pages and repeat from offset 0 without `evidence_version`.
+  Raising `offset` by hand without it skips this check.
+- `next_query` writes `since` and `until` as in `window`. If that form is longer than
+  `limits.input_chars`, it repeats your own text, or a defaulted `until` without
+  trailing zeros. The instants are always exact, never rounded.
+- If `next_query` is null while `has_more` is true, the pages read so far are
+  incomplete and `next_query_unavailable` names the limit that stopped them:
+  - `limits.page_offset`: the next page is beyond it. Repeat from offset 0 with a
+    larger `limit` or a narrower window.
+  - `limits.input_chars`: the exact `until` or `evidence_version` is too long for it,
+    such as a defaulted `until` with a fraction of a second. Repeat from offset 0. To
+    keep the same window, copy `since` and `until` from `window` and raise
+    `limits.input_chars` to fit both the exact `until` and `evidence_version`; times
+    in `window` are 27 characters. A larger `limit` helps only if all `changes` and
+    `coverage` then fit one page, and it cannot exceed `limits.result_count`. If only
+    `until` is too long, an explicit whole-second time that fits also works, but it
+    changes the window.
+- The comparison reads all applied evidence up to `until`, so work grows with
+  history. More than `limits.observations` changes in total, including `not_observed`
+  entries, a response over `output_bytes`, or an exceeded operation deadline refuses
+  instead of returning a partial answer.
+
 ### Responses without identified devices
 
 An empty device list is not an empty network. Read unidentified responses without

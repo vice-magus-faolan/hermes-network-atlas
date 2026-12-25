@@ -11,12 +11,23 @@ QUERY_SCHEMA = {
                     "relations or history. Use view=topology for retained SSH routes/neighbors and unresolved "
                     "next-hop reasons. Use view=status for bounded currently authorized next actions when "
                     "inventory is empty; view=unresolved explains original evidence and identity lineage. "
+                    "Use view=changes with since for what changed across the network in a time window; its "
+                    "not_observed entries and coverage gaps never mean offline or deleted. "
                     "After inspect/discover, reconcile the returned batch_id before querying device IDs. "
                     "Historical evidence establishes neither current reachability nor access. Never collects."),
     "parameters": {
         "type": "object", "additionalProperties": False,
         "properties": {
-            "view": {"type": "string", "enum": ["devices", "status", "history", "unresolved", "endpoints", "topology"]},
+            "view": {"type": "string", "enum": ["devices", "status", "history", "unresolved", "endpoints", "topology",
+                                                "changes"]},
+            "since": {"type": "string", "maxLength": 64, "description": (
+                "Changes view only, required: RFC3339 window start with timezone, e.g. 2026-01-02T00:00:00Z. "
+                "Evidence observed at or before it is the baseline.")},
+            "until": {"type": "string", "maxLength": 64, "description": (
+                "Changes view only: RFC3339 window end, default now. Follow next_query for later pages.")},
+            "evidence_version": {"type": "string", "maxLength": 128, "description": (
+                "Changes view only: copy unchanged from next_query. If refused, evidence for the window changed; "
+                "discard earlier pages and repeat from offset 0 without it.")},
             "batch_id": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
                          "description": ("Optional exact stored batch filter for unresolved/endpoints/topology views; "
                                          "foreign origin remains read-only knowledge.")},
