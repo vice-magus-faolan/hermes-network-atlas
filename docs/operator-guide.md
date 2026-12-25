@@ -661,9 +661,17 @@ Limits:
   between pages: the next page is then refused with an `evidence_version:` error.
   Discard the earlier pages and repeat from offset 0 without `evidence_version`.
   Raising `offset` by hand without it skips this check.
-- If `next_query` is null while `has_more` is true, `next_query_unavailable` says that
-  the next page is beyond `limits.page_offset`. The pages read so far are incomplete;
-  repeat from offset 0 with a larger `limit` or a narrower window.
+- `next_query` writes `since` and `until` as in `window`. If that form is longer than
+  `limits.input_chars`, it repeats your own text, or a defaulted `until` without
+  trailing zeros. The instants are always exact, never rounded.
+- If `next_query` is null while `has_more` is true, the pages read so far are
+  incomplete and `next_query_unavailable` names the limit that stopped them:
+  - `limits.page_offset`: the next page is beyond it. Repeat from offset 0 with a
+    larger `limit` or a narrower window.
+  - `limits.input_chars`: the exact `until` or `evidence_version` is too long for it,
+    such as a defaulted `until` with a fraction of a second. Repeat from offset 0 with
+    a larger `limit`, or raise `limits.input_chars`. If only `until` is too long, an
+    explicit whole-second time also works if it fits.
 - The comparison reads all applied evidence up to `until`, so work grows with
   history. More than `limits.observations` changes in total, including `not_observed`
   entries, a response over `output_bytes`, or an exceeded operation deadline refuses

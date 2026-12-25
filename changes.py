@@ -393,6 +393,18 @@ def _evidence_version(store: Store, window: dict) -> str:
     return "-".join(str(count) for count in counts)
 
 
+def _boundary(instant: str, given: str | None, maximum: int) -> str:
+    """Write one window end within the text limit, never rounded.
+
+    The stored form is fixed width and can be longer than what the caller sent.
+    The caller's own text was accepted under the same limit and names the same
+    instant. A defaulted end can only drop zeros, so a real fraction may not fit.
+    """
+    if len(instant) <= maximum:
+        return instant
+    return given or instant.removesuffix("Z").rstrip("0").rstrip(".") + "Z"
+
+
 def _continuation(store: Store | None, params: dict, window: dict, version: str | None, more: bool) -> dict:
     """Offer only a next page that this policy accepts and that detects late commits."""
     following = params["offset"] + params["limit"]
@@ -403,8 +415,17 @@ def _continuation(store: Store | None, params: dict, window: dict, version: str 
             "limits.page_offset: more entries exist, but the next page is beyond this limit; "
             "repeat from offset 0 with a larger limit or a narrower window")}
     # Repeating the resolved end keeps later pages on the same window.
-    return {"next_query": {"view": "changes", **window, "limit": params["limit"], "offset": following,
-                           "evidence_version": version}, "next_query_unavailable": None}
+    maximum = store.policy.limits.input_chars
+    texts = {**{key: _boundary(instant, params.get(key), maximum) for key, instant in window.items()},
+             "evidence_version": version}
+    unfit = [key for key, text in texts.items() if len(text) > maximum]
+    if unfit:
+        shorter_end = "an explicit whole-second until, " if unfit == ["until"] else ""
+        return {"next_query": None, "next_query_unavailable": (
+            f"limits.input_chars: more entries exist, but the exact {' and '.join(unfit)} for the next page would "
+            f"exceed this limit; repeat from offset 0 with {shorter_end}a larger limit or a raised limits.input_chars")}
+    return {"next_query": {"view": "changes", **texts, "limit": params["limit"], "offset": following},
+            "next_query_unavailable": None}
 
 
 def _report(store: Store | None, params: dict, window: dict) -> dict:

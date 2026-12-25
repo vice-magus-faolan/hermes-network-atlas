@@ -2,6 +2,7 @@
 """Synthetic window comparisons through the real tool and CLI query paths."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 import importlib
@@ -13,8 +14,10 @@ from test_core import AtlasFixture, NOW
 
 load_package()
 batches = importlib.import_module("atlas_test_plugin.batches")
+changes = importlib.import_module("atlas_test_plugin.changes")
 config = importlib.import_module("atlas_test_plugin.config")
 core = importlib.import_module("atlas_test_plugin.core")
+query = importlib.import_module("atlas_test_plugin.query")
 reconcile = importlib.import_module("atlas_test_plugin.reconcile")
 storage = importlib.import_module("atlas_test_plugin.storage")
 tools = importlib.import_module("atlas_test_plugin.tools")
@@ -356,6 +359,86 @@ class ChangeReportTests(AtlasFixture):
         refused = json.loads(query({**first["next_query"], "offset": 2}))
         self.assertTrue(refused["error"].startswith("offset: "), refused)
         self.assertIsNone(self.report(2, 7)["next_query_unavailable"])
+
+    def limited(self, input_chars):
+        """Apply one lowered text limit to both the tool policy and the CLI's own configuration."""
+        self.raw["limits"]["input_chars"] = input_chars
+        (self.home / "network-atlas" / "config.yaml").write_text(json.dumps(self.raw))
+        return config.validate_policy(self.raw, self.home)
+
+    def pages(self, params, policy, *, clock=None):
+        """Follow next_query unchanged, one second later per page, requiring the CLI to agree with the tool."""
+        pages, clock = [], clock or day(20)
+        while params:
+            with patch.object(query, "utc_now", return_value=clock + timedelta(seconds=len(pages))):
+                page = json.loads(tools.Handlers(lambda: policy).query(params))
+                self.assertNotIn("error", page)
+                self.assertEqual(self.cli(["query", "--query-json", json.dumps(params)]), (0, page))
+            pages.append(page)
+            params = page["next_query"]
+        return pages
+
+    def content(self, pages):
+        return [{key: value for key, value in page.items() if not key.startswith("next_query")} for page in pages]
+
+    def test_continuation_fits_a_short_text_limit_with_exact_window_and_content(self):
+        ids = self.week()
+        # Both ends are 25 characters; the stored form of the same instants is 27.
+        explicit = {"view": "changes", "since": "2026-10-02T12:00:00+00:00", "until": "2026-10-07T07:00:00-05:00",
+                    "limit": 1}
+        defaulted = {key: value for key, value in explicit.items() if key != "until"}
+        window = {"since": storage.timestamp(day(2)), "until": storage.timestamp(day(7))}
+        cases = {"explicit end": (explicit, None), "default end": (defaulted, day(7)),
+                 "default end with a short fraction": (defaulted, day(7) + timedelta(milliseconds=500))}
+        expected = {name: self.pages(params, self.limited(4096), clock=clock)
+                    for name, (params, clock) in cases.items()}
+        small = self.limited(25)
+        for name, (params, clock) in cases.items():
+            with self.subTest(name=name):
+                pages = self.pages(params, small, clock=clock)
+                self.assertEqual(len(pages), 6)
+                self.assertFalse(pages[-1]["has_more"])
+                self.assertEqual(self.content(pages), self.content(expected[name]))
+                self.assertEqual([page["next_query"]["evidence_version"] for page in pages[:-1]],
+                                 [page["next_query"]["evidence_version"] for page in expected[name][:-1]])
+                # A roomy policy keeps repeating the stored form.
+                following = expected[name][0]["next_query"]
+                self.assertEqual({key: following[key] for key in window}, expected[name][0]["window"])
+        self.assertEqual(expected["explicit end"][0]["window"], window)
+        self.assertEqual(expected["default end with a short fraction"][0]["window"]["until"],
+                         "2026-10-07T12:00:00.500000Z")
+
+        following = self.pages(explicit, small)[0]["next_query"]
+        self.hostname(ids["b"], "renamed", 6)
+        refused = json.loads(tools.Handlers(lambda: small).query(following))
+        self.assertTrue(refused["error"].startswith("evidence_version: "), refused)
+        self.assertEqual(self.cli(["query", "--query-json", json.dumps(following)])[0], 2)
+
+    def test_continuation_that_cannot_fit_the_text_limit_is_explained(self):
+        self.week()
+        small = self.limited(25)
+        params = {"view": "changes", "since": "2026-10-02T12:00:00Z", "limit": 1}
+        fraction = day(7) + timedelta(microseconds=123456)
+        token = "123456789-12345-12345-1234"
+        for name, clock, version, unfit in (
+                ("fractional end", fraction, None, "until"), ("evidence token", day(7), token, "evidence_version"),
+                ("both", fraction, token, "until and evidence_version")):
+            with self.subTest(name=name):
+                # Millions of rows would be needed to store a token this long.
+                stored = patch.object(changes, "_evidence_version", return_value=version) if version else nullcontext()
+                with stored:
+                    pages = self.pages(params, small, clock=clock)
+                self.assertEqual(len(pages), 1)
+                self.assertEqual((pages[0]["has_more"], pages[0]["total_count"], len(pages[0]["changes"])),
+                                 (True, 6, 1))
+                self.assertEqual(pages[0]["window"]["until"], storage.timestamp(clock))
+                reason = pages[0]["next_query_unavailable"]
+                self.assertTrue(reason.startswith(f"limits.input_chars: more entries exist, but the exact {unfit} "),
+                                reason)
+                # A shorter end is suggested only where it would be enough.
+                self.assertEqual("whole-second until" in reason, unfit == "until")
+        # At exactly the stored width the same fractional end continues.
+        self.assertEqual(len(self.pages(params, self.limited(27), clock=fraction)), 6)
 
     def test_inspection_repeats_ended_address_and_new_device_relationship(self):
         interface = core.add_interface(self.store, self.device, "eth0", now=day(0))
