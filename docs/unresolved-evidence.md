@@ -203,21 +203,28 @@ The response keeps the ordinary `evidence` item unchanged and adds
 
 Private addresses repeat across networks, so an address counts for or against a
 device only if it was recorded in the same scope as the observation: the same
-profile, network name and CIDR, or the same inspected SSH alias. Every other
-observation of that address is background in `address_context` and never counted:
+profile, network name and CIDR, or the same inspected SSH alias. Other observations
+attached to stored assignments of that address are background, sampled in
+`address_context` and never counted for or against a device:
 
 - `origin: "other_scope"`: recorded from another profile, network or inspection.
 - `origin: "not_recorded"`: recorded without a network, for example with the
   operator's address command. It may be the same network, but Atlas cannot tell.
 
-Each entry in `address_context.records` is one stored observation with its own
+Each entry in `address_context.records` is one attached observation with its own
 `evidence`, so a device seen three times on another network gives three records. One
 assignment can hold observations from several networks: those from the observation's
 own scope count, and the others are still listed here. An assignment with no address
 observation attached is one `not_recorded` record. `ended_at` belongs to the whole
 assignment. At most five records are shown, or `limits.result_count` if lower: active
 assignments first, then the most recent observation. `omitted_count` is the exact number
-of records not shown. The item's own `current_address_candidate_device_ids`
+of such records not shown.
+
+This is not every sighting of the address. An observation attached to no assignment,
+because its batch is not reconciled or it stayed unresolved, is neither shown nor in
+`omitted_count`. List those with `{"view":"unresolved","address":"192.0.2.10"}`.
+
+The item's own `current_address_candidate_device_ids`
 and `address_ownership_conflict` still cover every network, so they can name devices
 that are only context here. A universal MAC identifies its device on any network.
 
@@ -270,12 +277,27 @@ device although a stored one may be the same host: an SSH alias without a device
 a local host whose interfaces are recorded on several devices. For SSH, if you know
 the host, associate the alias with it before reconciling.
 
-`inspect_candidate` names the `device_id` it is about and the `target` to pass. They
-differ only when an authorized SSH alias is spelled like that device ID: inspection
-reads a target as an alias first, so `target` is then the device's own alias. The
+`review_inspection_access` is a read-only device query. Its `access` list shows the
+device's SSH aliases and whether this profile's policy authorizes each one now. The
+answer never gives a target to inspect, because policy can change after you read it.
+Inspection reads a target as an alias first, so a saved device ID would select another
+host once an alias with the same spelling is authorized. If you decide to inspect:
+
+1. Repeat the device query and read the alias that is authorized now.
+2. Verify outside Atlas which host that alias reaches now, for example in your OpenSSH
+   configuration. Stop if you cannot.
+3. Request the inspection separately, with that alias and not the device ID.
+
+An inspection reports what the host has now, not who sent the older observation. The
 action is left out when the device has no single authorized alias of its own, or when
 more aliases are stored than `limits.result_count` lets Atlas check, including old ones
 you no longer authorize. The rest of the answer is unaffected.
+
+`review_address_assignments` is also read-only. It lists every device that currently
+holds the address, on any network. Do not end an assignment because of this conflict:
+one assignment can span several networks, and ending it ends it for all of them.
+`address_context` is a sample of recorded evidence, so it cannot show that an
+assignment belongs to one network only. Leaving the conflict in place is safe.
 
 Shortened synthetic answers. A pending ping reply with a universal MAC that is
 already recorded on one device:
@@ -327,7 +349,8 @@ Limits:
 - More matching devices in total, or records of one kind, than `limits.result_count`
   refuses instead of hiding a candidate or conflict, also for an established
   observation. So does a response over `limits.output_bytes` or an exceeded deadline.
-  `address_context` is the exception: it is a sample with an exact `omitted_count`.
+  `address_context` is the exception: it is a sample, and `omitted_count` is exact for
+  assignment evidence only.
 
 ## Bounds and trust
 

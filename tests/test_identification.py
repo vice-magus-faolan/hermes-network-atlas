@@ -147,6 +147,10 @@ class IdentificationTests(AtlasFixture):
             self.assertFalse(any(entry["established"] for entry in answer["candidates"]))
             self.assertIn("leave_unresolved", self.actions(answer))
             self.assertTrue(answer["missing"])
+        # A saved inspection target could select another host later, so none is ever given.
+        for entry in answer["next_actions"]:
+            self.assertNotEqual(entry.get("tool"), "network_inspect")
+            self.assertNotIn("target", entry.get("parameters", {}))
         return answer
 
     def actions(self, answer):
@@ -318,8 +322,9 @@ class IdentificationTests(AtlasFixture):
         self.assertEqual(self.judged(answer), {
             self.device: ("contradicted", ["ssh_alias"], ["universal_mac_on_other_device"]),
             other: ("contradicted", ["universal_mac"], ["ssh_alias_on_other_device"])})
-        inspect, = [entry for entry in answer["next_actions"] if entry["action"] == "inspect_candidate"]
-        self.assertEqual((inspect["parameters"], inspect["effect"]), ({"target": self.device}, "collects"))
+        review, = [entry for entry in answer["next_actions"] if entry["action"] == "review_inspection_access"]
+        self.assertEqual((review["tool"], review["parameters"], review["effect"]),
+                         ("network_query", {"device_id": self.device}, "read_only"))
 
         self.update("ssh_alias", ALIAS, device=other, now=day(2))
         self.update("hostname", "alpha", now=day(2))
@@ -577,28 +582,72 @@ class IdentificationTests(AtlasFixture):
                          (self.device, "subsequently_resolved"))
         self.assertEqual(self.explain(reply)["status"], "no_safe_match")
 
-    def test_alias_spelled_like_a_device_id_never_redirects_inspection(self):
+    def authorizing(self, *aliases):
+        hosts = {f"host-{index}": {"alias": alias, "inspect": True} for index, alias in enumerate(aliases)}
+        return config.validate_policy({**self.raw, "ssh": {"enabled": True, "hosts": hosts}}, self.home)
+
+    def reviews(self, answer):
+        return [entry for entry in answer["next_actions"] if entry["action"] == "review_inspection_access"]
+
+    def test_saved_advice_cannot_select_another_host_after_an_alias_is_authorized(self):
         self.update("ssh_alias", ALIAS, now=day(0))
+        before = self.authorizing(ALIAS)
         batch = self.ssh(1, mac=MAC_A)
-        def target(*aliases):
-            hosts = {f"host-{index}": {"alias": alias, "inspect": True} for index, alias in enumerate(aliases)}
-            policy = config.validate_policy({**self.raw, "ssh": {"enabled": True, "hosts": hosts}}, self.home)
-            found = [entry for entry in self.explain(batch, "name", policy=policy)["next_actions"]
-                     if entry["action"] == "inspect_candidate"]
-            self.assertTrue(all(entry["device_id"] == self.device for entry in found))
-            # The resolver inspection uses must reach this device's alias; it runs no transport.
-            return [(entry["parameters"]["target"], ssh_identity.resolve_target(
-                policy, entry["parameters"], time.monotonic() + 5)) for entry in found]
-        self.assertEqual(target(ALIAS), [(self.device, ALIAS)])
-        # Another host's alias is spelled like this device's ID: name the device's own alias instead.
-        self.assertEqual(target(ALIAS, self.device), [(ALIAS, ALIAS)])
-        # Without one unambiguous alias of its own there is no safe target.
-        self.assertEqual(target(self.device), [])
+        review, = self.reviews(self.explain(batch, "name", policy=before))
+
+        # Policy then authorizes another host under an alias spelled like this device's ID.
+        # Inspection reads the alias first, so the same string now selects that other host.
+        after = self.authorizing(ALIAS, self.device)
+        def resolved(policy):
+            return ssh_identity.resolve_target(policy, {"target": self.device}, time.monotonic() + 5)
+        self.assertEqual((resolved(before), resolved(after)), (ALIAS, self.device))
+
+        # The saved advice still reads the device it was about, and shows its current mapping.
+        for policy, authorized in ((before, True), (after, True), (self.authorizing(self.device), False)):
+            shown, = self.read({"view": "devices", **review["parameters"]}, policy=policy)["devices"]
+            self.assertEqual(shown["id"], self.device)
+            self.assertEqual([(entry["alias"], entry["authorized_for_atlas_ssh_inspection"])
+                              for entry in shown["access"]], [(ALIAS, authorized)])
+        self.assertIn("verify independently which host", review["why"])
+        self.assertIn("Do not use the device ID", review["why"])
+
+        # The collision itself changes nothing; without one unambiguous alias nothing is suggested.
+        self.assertEqual(self.reviews(self.explain(batch, "name", policy=after)), [review])
+        self.assertEqual(self.reviews(self.explain(batch, "name", policy=self.authorizing(self.device))), [])
         other, _ = self.known("Other")
         self.update("ssh_alias", ALIAS, device=other, now=day(0))
-        self.assertEqual(target(ALIAS, self.device), [])
+        self.assertEqual(self.reviews(self.explain(batch, "name", policy=after)), [])
 
-    def test_too_many_stored_aliases_remove_only_the_inspection(self):
+    def test_address_conflict_advice_never_ends_an_assignment_shared_with_another_network(self):
+        first, assignment = self.known("First", mac=MAC_A, address=IP_A)
+        second, _ = self.known("Second", mac=MAC_B, address=IP_A)
+        reply, shared = self.ping(5, None, IP_A), self.second_profile()
+        self.ping(3, MAC_A, IP_A, apply=True, policy=shared)
+        answer = self.explain(reply)
+        # The conflict is on this network, but First's one assignment is also evidence for the other.
+        self.assertEqual(set(self.judged(answer)), {first, second})
+        self.assertEqual([(entry["assignment_id"], entry["origin"]) for entry in answer["address_context"]["records"]],
+                         [(assignment, "other_scope")])
+        review, = [entry for entry in answer["next_actions"] if entry["action"] == "review_address_assignments"]
+        self.assertEqual((review["tool"], review["effect"]), ("network_query", "read_only"))
+        self.assertNotIn("end-address", json.dumps(answer))
+        for text in ("no reason to end an assignment", "can span networks", "cannot rule that out"):
+            self.assertIn(text, review["why"])
+        listed = self.read({"view": "devices", **review["parameters"]})["devices"]
+        self.assertEqual({entry["id"] for entry in listed}, {first, second})
+
+        # Sightings attached to no assignment, pending or MAC-less, are outside the sample and its count.
+        loose = [self.ping(4, MAC_A, IP_A, policy=shared), self.ping(4, None, IP_A, apply=True, policy=shared)]
+        self.assertEqual(self.explain(reply)["address_context"], answer["address_context"])
+        self.assertIn("neither shown nor counted", answer["address_context"]["meaning"])
+        sightings = {entry["id"] for entry in self.read({"address": IP_A})["evidence"]}
+        self.assertLessEqual({self.original(batch) for batch in loose}, sightings)
+        # Once attached, the pending sighting becomes a context record.
+        self.apply(loose[0], 6, policy=shared)
+        records = self.explain(reply)["address_context"]["records"]
+        self.assertEqual((len(records), records[0]["evidence"]["batch_id"]), (2, loose[0]))
+
+    def test_too_many_stored_aliases_remove_only_the_access_review(self):
         device, _ = self.known("Router", mac=MAC_A)
         # The old aliases were recorded while an earlier policy still authorized them.
         earlier = config.validate_policy({**self.raw, "ssh": {"enabled": True, "hosts": {
@@ -609,7 +658,7 @@ class IdentificationTests(AtlasFixture):
                     {"device_id": device, "field": "ssh_alias", "value": alias}, earlier), now=day(0))
         pending = self.ping(1, MAC_A, IP_A)
         fits = self.explain(pending, policy=self.limited(3))
-        self.assertEqual(self.actions(fits), ["reconcile_batch", "inspect_candidate", "leave_unresolved"])
+        self.assertEqual(self.actions(fits), ["reconcile_batch", "review_inspection_access", "leave_unresolved"])
 
         # Two of the three aliases are no longer authorized, but they still exceed a bound of two.
         small = self.limited(2)

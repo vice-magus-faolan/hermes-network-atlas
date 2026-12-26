@@ -5,7 +5,7 @@ Candidates come from the interface, alias and address records reconciliation use
 Only a saved reconciliation establishes identity: nothing here links, stores or
 remembers an answer. An address, hostname or unstable MAC can suggest a device but
 never identifies one. Private addresses repeat, so an address counts only when it was
-recorded in the observation's own scope; other records are shown as context.
+recorded in the observation's own scope; other assignment evidence is sampled as context.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from .identity import mac_address
 from .ssh_identity import AliasBoundError, mapped_alias
 from .storage import Store, encode
 
-MAX_INSPECTIONS = 5
+MAX_ACCESS_REVIEWS = 5
 MAX_ADDRESS_CONTEXT = 5
 # One profile's named network or inspected alias; anything looser cannot prove the same network.
 SAME_SCOPE = "b.policy_context=? AND b.scope_kind=? AND b.scope_name=? AND b.scope_value=?"
@@ -120,12 +120,13 @@ def _assignments(store: Store, item: dict) -> list[dict]:
 
 
 def _address_context(store: Store, item: dict) -> dict:
-    """Sample the observations of this address that _assignments leaves out.
+    """Sample the observations attached to this address's assignments that _assignments leaves out.
 
     Each excluded observation is one record, even when its assignment also has evidence
     from the observation's own scope. The outer join keeps an assignment without any
-    attached observation as one record. None of them count, so a sample with an exact
-    omitted count hides no candidate or conflict.
+    attached observation as one record. Sightings attached to no assignment, such as
+    unreconciled or MAC-less ones, are outside both the sample and its exact omitted
+    count. None of the records count, so sampling them hides no candidate or conflict.
     """
     rows, total = [], 0
     if item["address"]:
@@ -143,9 +144,11 @@ def _address_context(store: Store, item: dict) -> dict:
     records = [{**{key: row[key] for key in ("device_id", "assignment_id", "ended_at")},
                 "origin": "other_scope" if row["batch_id"] else "not_recorded",
                 "evidence": _evidence(store, row["evidence_id"])} for row in rows]
-    return {"meaning": "Other observations of this address, from another profile, network or inspection "
-                       "(other_scope) or without a recorded network (not_recorded). They may describe a different "
-                       "network, so they neither support nor contradict any device here.",
+    return {"meaning": "A sample of other observations attached to stored assignments of this address, from another "
+                       "profile, network or inspection (other_scope) or without a recorded network (not_recorded). An "
+                       "assignment with no attached observation is one record. They may describe a different network, "
+                       "so they neither support nor contradict any device here. Sightings not attached to an "
+                       "assignment, such as unreconciled ones, are neither shown nor counted in omitted_count.",
             "records": records, "omitted_count": total - len(rows)}
 
 
@@ -395,35 +398,40 @@ def _reconcile_action(store: Store, item: dict, usable: bool, named: str | None)
                 "using the local CLI update command." if batch["collector"] == "ssh" and not named else "")}]
 
 
-def _inspection_target(store: Store, device: str) -> str | None:
-    """Name a target that inspection resolves to this device, or none.
+def _has_inspection_alias(store: Store, device: str) -> bool:
+    """Whether this device has exactly one provable, currently authorized alias.
 
-    Inspection reads a target as an alias first. A device ID that is also an
-    authorized alias would reach that alias's host, so use the device's own alias.
-    Inspection would refuse a device without one provable alias, so suggest nothing;
-    an optional action must not cost the answer. Other failures still refuse the query.
+    Without one there is no inspection access to review, and an optional action must
+    not cost the answer. Other failures still refuse the query.
     """
     try:
-        alias = mapped_alias(store, device)
+        mapped_alias(store, device)
     except (RequestError, AliasBoundError):
-        return None
-    return alias if device in store.policy.authorized_aliases else device
+        return False
+    return True
 
 
 def _optional_actions(store: Store, item: dict, signals: Signals, candidates: list) -> list[dict]:
-    """Supported ways to learn more. Each is a separate explicit request under current policy."""
+    """Supported ways to learn more. Each is a separate explicit request under current policy.
+
+    Advice can be followed long after this snapshot. An inspection target is read as an
+    alias first, so a saved device ID could by then select another host. No target is
+    given: the device query matches only the ID, whatever aliases policy has gained.
+    """
     batch, result = item["batch"], []
     if len(_current_holders(signals)) > 1:
         result.append({"action": "review_address_assignments", "effect": "read_only", "tool": "network_query",
                        "parameters": {"address": item["address"]}, "why":
-                       "Several of these candidates currently hold this address in the observation's own scope. If you "
-                       "know one no longer uses it, end its assignment_id with the local CLI end-address command. The "
-                       "query also lists devices from other networks; leave those alone."})
-    targets = [(entry["device_id"], _inspection_target(store, entry["device_id"])) for entry in candidates]
-    result += [{"action": "inspect_candidate", "effect": "collects", "tool": "network_inspect", "device_id": device,
-                "parameters": {"target": target}, "why":
-                "Reports the addresses and MACs this device has now. It does not show who sent the older observation."}
-               for device, target in [pair for pair in targets if pair[1]][:MAX_INSPECTIONS]]
+                       "Several of these candidates currently hold this address in the observation's own scope. This "
+                       "lists every device holding it, on any network. The conflict is no reason to end an assignment: "
+                       "one assignment can span networks, and address_context is a sample that cannot rule that out."})
+    reviewable = [entry["device_id"] for entry in candidates if _has_inspection_alias(store, entry["device_id"])]
+    result += [{"action": "review_inspection_access", "effect": "read_only", "tool": "network_query",
+                "parameters": {"device_id": device}, "why":
+                "Shows this device's SSH aliases and whether policy authorizes them now; it inspects nothing. Before "
+                "any separate inspection, verify independently which host the alias reaches now. Do not use the device "
+                "ID as the target: it selects another host if policy authorizes an alias with the same spelling."}
+               for device in reviewable[:MAX_ACCESS_REVIEWS]]
     if (batch["local_policy_context"] and batch["collector"] == "ping" and signals.mac is None
             and any(network.passive and (network.name, network.cidr) == (batch["scope_name"], batch["scope_value"])
                     for network in store.policy.networks)):

@@ -707,13 +707,25 @@ hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","eviden
    in `candidates` is inference.
 2. Compare each candidate's `supports` and `contradictions`, then `missing`. Both cite
    stored evidence IDs.
-3. Read `address_context` as background only. Each record is one observation of the same
-   address on another network, or made by hand without a network; none are counted.
-4. Take the first of `next_actions` that you agree with. For `reconcile_batch`, run
-   `hermes -p PROFILE network-atlas reconcile --batch-id BATCH_ID`, then repeat the
-   query. For `inspect_candidate`, pass its `target` exactly as given. For
-   `leave_unresolved`, do nothing: that is a normal result for an address without a
-   MAC or a phone using a private MAC.
+3. Read `address_context` as background only. It samples evidence attached to stored
+   assignments of the same address on another network, or without a recorded network.
+   None of it counts for or against a device. It and its `omitted_count` leave out
+   sightings attached to no assignment, such as unreconciled ones.
+4. Take the first of `next_actions` that you agree with:
+   - `reconcile_batch`: run
+     `hermes -p PROFILE network-atlas reconcile --batch-id BATCH_ID`, then repeat the
+     query.
+   - `review_inspection_access`: read the device's current SSH aliases with
+     `hermes -p PROFILE network-atlas query --query-json '{"device_id":"DEVICE_ID"}'`.
+     This inspects nothing. Before any separate inspection, repeat this query and verify
+     outside Atlas which host the authorized alias reaches now. Pass that alias to
+     `inspect`, not the device ID: the ID selects another host if policy authorizes an
+     alias with the same spelling.
+   - `review_address_assignments`: compare the devices holding the address. Do not end
+     an assignment because of the conflict; it can also cover other networks, and
+     `address_context` cannot rule that out.
+   - `leave_unresolved`: do nothing. That is a normal result for an address without a
+     MAC or a phone using a private MAC.
 
 An address-only reply stays unlinked for good. An SSH inspection result can still
 resolve later, through its alias in the profile that inspected it. A profile sharing
