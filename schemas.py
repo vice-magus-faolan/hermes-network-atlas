@@ -10,7 +10,8 @@ QUERY_SCHEMA = {
     "description": ("Read stored device inventory (hostname, OS, interfaces, addresses and provenance), endpoints, "
                     "relations or history. Use view=topology for retained SSH routes/neighbors and unresolved "
                     "next-hop reasons. Use view=status for bounded currently authorized next actions when "
-                    "inventory is empty; view=unresolved explains original evidence and identity lineage. "
+                    "inventory is empty; view=unresolved explains original evidence and identity lineage; "
+                    "add evidence_id to ask which device one observation could belong to. "
                     "Use view=changes with since for what changed across the network in a time window; its "
                     "not_observed entries and coverage gaps never mean offline or deleted. "
                     "After inspect/discover, reconcile the returned batch_id before querying device IDs. "
@@ -31,6 +32,12 @@ QUERY_SCHEMA = {
             "batch_id": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
                          "description": ("Optional exact stored batch filter for unresolved/endpoints/topology views; "
                                          "foreign origin remains read-only knowledge.")},
+            "evidence_id": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                            "description": (
+                "Unresolved view only, without other filters: id of one listed observation. Returns candidate "
+                "devices with support, contradictions, missing evidence and next actions. Candidates are "
+                "inference, never an established link; leaving it unresolved is a valid answer. address_context "
+                "lists the same address on other or unknown networks: background, not candidates.")},
             **{key: {"type": "string", "maxLength": 4096} for key in
                ("device_id", "name", "address", "device_type", "status", "access_method",
                 "relationship", "related_to", "text")},

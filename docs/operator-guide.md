@@ -697,6 +697,32 @@ Originals remain listed after resolution; retained totals are not current failur
 counts. The batch summary separates current uncertainty from resolved/supporting
 history and points to complete detail pagination. See [unresolved evidence](unresolved-evidence.md).
 
+To ask which device one of these observations could belong to, copy its `id`:
+
+```sh
+hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","evidence_id":"EVIDENCE_ID"}'
+```
+
+1. Read `identification.status`. Only `established` is a recorded link; every entry
+   in `candidates` is inference.
+2. Compare each candidate's `supports` and `contradictions`, then `missing`. Both cite
+   stored evidence IDs.
+3. Read `address_context` as background only. Each record is one observation of the same
+   address on another network, or made by hand without a network; none are counted.
+4. Take the first of `next_actions` that you agree with. For `reconcile_batch`, run
+   `hermes -p PROFILE network-atlas reconcile --batch-id BATCH_ID`, then repeat the
+   query. For `inspect_candidate`, pass its `target` exactly as given. For
+   `leave_unresolved`, do nothing: that is a normal result for an address without a
+   MAC or a phone using a private MAC.
+
+An address-only reply stays unlinked for good. An SSH inspection result can still
+resolve later, through its alias in the profile that inspected it. A profile sharing
+the store sees that profile's alias association, not its own.
+
+The query changes nothing and collects nothing. See
+[which device could this be](unresolved-evidence.md#which-device-could-this-be)
+for every status, a supported and an unresolved example, and the limits.
+
 TCP/UDP endpoint history is another separate read-only view:
 
 ```sh

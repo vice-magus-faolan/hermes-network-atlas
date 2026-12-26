@@ -8,8 +8,9 @@ NULL original `entity_id` alone never means unresolved identity.
 
 ## Request contract
 
-Only `view`, optional `address`, optional `batch_id`, `summary`, `limit`, and
-`offset` are accepted for this view. Filters intersect. No device ID is required.
+Only `view`, optional `address`, optional `batch_id`, `summary`, `limit`, `offset`
+and `evidence_id` are accepted for this view. Filters intersect. No device ID is
+required.
 
 - `address`: exact canonical unscoped IPv4/IPv6 literal. No CIDRs, hostnames,
   zone suffixes, normalized alternatives, wildcards or free text. The filter
@@ -26,6 +27,9 @@ Only `view`, optional `address`, optional `batch_id`, `summary`, `limit`, and
 - `summary`: boolean, default false. True requires one exact `batch_id` and offset
   zero; it returns compact current diagnostics instead of an evidence page.
   The optional address filter still intersects. See below for counts and bounds.
+- `evidence_id`: the `id` of one original observation listed by this view. Accepted
+  only with `view`; it adds an `identification` answer to that one item. See
+  [which device could this be](#which-device-could-this-be).
 - `batch_id` also works in the endpoints and topology views. The devices, status
   and history views reject it. Other inventory and history filters are rejected
   on this view. There are no SQL, path, command, source, policy or grant inputs.
@@ -180,6 +184,150 @@ label reuse across different addresses. An IP match with a new MAC is NEVER
 same-subject lineage. Such address candidates are shown separately. This is
 read-only interpretation of stored lineage, not reconciliation or an identity
 authorization engine. Retired/known/stale devices are not reactivated by reading.
+
+## Which device could this be
+
+Copy an item's `id` from the evidence page and ask about that one observation:
+
+    hermes network-atlas query --query-json '{"view":"unresolved","evidence_id":"EVIDENCE_ID"}'
+
+The response keeps the ordinary `evidence` item unchanged and adds
+`identification`. Three things stay separate:
+
+- `evidence[0]` is the historical observation and its saved outcome.
+- `candidates` are inference from stored records. `established` is always false on
+  a candidate, and nothing is saved or linked by asking.
+- `current` in each candidate is the present inventory record: name, hostname,
+  status, last sighting and whether it holds the observed address now, on the
+  observation's own network.
+
+Private addresses repeat across networks, so an address counts for or against a
+device only if it was recorded in the same scope as the observation: the same
+profile, network name and CIDR, or the same inspected SSH alias. Every other
+observation of that address is background in `address_context` and never counted:
+
+- `origin: "other_scope"`: recorded from another profile, network or inspection.
+- `origin: "not_recorded"`: recorded without a network, for example with the
+  operator's address command. It may be the same network, but Atlas cannot tell.
+
+Each entry in `address_context.records` is one stored observation with its own
+`evidence`, so a device seen three times on another network gives three records. One
+assignment can hold observations from several networks: those from the observation's
+own scope count, and the others are still listed here. An assignment with no address
+observation attached is one `not_recorded` record. `ended_at` belongs to the whole
+assignment. At most five records are shown, or `limits.result_count` if lower: active
+assignments first, then the most recent observation. `omitted_count` is the exact number
+of records not shown. The item's own `current_address_candidate_device_ids`
+and `address_ownership_conflict` still cover every network, so they can name devices
+that are only context here. A universal MAC identifies its device on any network.
+
+| `status` | Meaning |
+| --- | --- |
+| `established` | A saved reconciliation already identified the observation (`resolved_in_batch` or `subsequently_resolved`). `established` names the device, the application that did it and any evidence that now conflicts. |
+| `supported_candidate` | Exactly one device is assessed `meets_identity_rule` or `corroborated`. Still not a link. |
+| `no_safe_match` | There are candidates, but none can be singled out safely. |
+| `no_candidate` | No stored device matches on evidence that counts; check `address_context`. This does not prove a new device. |
+
+Each candidate has an `assessment`:
+
+- `meets_identity_rule`: reconciliation's existing rules name this device, from one
+  unshared universal MAC or, for an SSH batch, the alias's only device. A new
+  interface of the local host joins the one device that other interfaces in the same
+  collection already identify. Any contradictions are still listed.
+- `corroborated`: no contradiction, and either two different kinds of evidence agree
+  or a universal MAC or SSH alias matches where the rule itself cannot apply.
+- `weak`: only an address, only a hostname, or only a private/randomized MAC.
+  Several records of the same address are still one kind of evidence.
+- `contradicted`: some stored evidence counts against it.
+
+`supports` lists `universal_mac`, `unstable_mac`, `local_host`, `ssh_alias`, `address`
+and `hostname` matches. Hostnames recorded only as model inference are ignored.
+`contradictions` lists an identifier recorded on another device,
+an address assignment that ended before the observation, a different MAC at the
+address, a different hostname from the same inspection, or retirement. Each support
+points to stored `evidence`: its ID, batch, originating profile, scope, source,
+confidence, qualification and time. Each contradiction has an `evidence` list with
+the same fields plus the `device_id` each record belongs to; `different_hostname` also
+has `reported_evidence_id` for the inspection's own hostname. `device_retired` has an
+empty list: it is an operator's flag, not evidence about the observation. Find an ID
+in that device's `view=history`, or follow the batch with `view=unresolved`. Address
+support also has `timing`: `spans_observation`, `last_recorded_before_observation` or
+`first_recorded_after_observation`. Its `first_seen` and `last_seen` cover only the
+observation's own scope.
+
+An SSH alias belongs to the profile that collected the batch. `ssh_alias` matches use
+the association stored for that originating profile, even when another profile sharing
+the store asks; the reader's own mapping of the same alias name is not used.
+
+`missing` says what the identity rules still need. `next_actions` lists supported
+actions, the preferred one first; `effect` says whether an action is `read_only`,
+`collects`, `changes_inventory` or does nothing (`none`). The query runs none of
+them. It suggests only what the current profile's policy allows, and each action
+checks policy again when you request it. `leave_unresolved` is always available
+until the observation is established. It comes first when there is no supported
+candidate and no saved batch to apply, and when applying a batch would record a new
+device although a stored one may be the same host: an SSH alias without a device, or
+a local host whose interfaces are recorded on several devices. For SSH, if you know
+the host, associate the alias with it before reconciling.
+
+`inspect_candidate` names the `device_id` it is about and the `target` to pass. They
+differ only when an authorized SSH alias is spelled like that device ID: inspection
+reads a target as an alias first, so `target` is then the device's own alias. The
+action is left out when the device has no single authorized alias of its own, or when
+more aliases are stored than `limits.result_count` lets Atlas check, including old ones
+you no longer authorize. The rest of the answer is unaffected.
+
+Shortened synthetic answers. A pending ping reply with a universal MAC that is
+already recorded on one device:
+
+```json
+{"status": "supported_candidate", "established": null,
+ "candidates": [{"device_id": "DEVICE_ID", "established": false, "assessment": "meets_identity_rule",
+   "supports": [{"signal": "universal_mac", "evidence": {"evidence_id": "EVIDENCE_ID", "batch_id": "BATCH_ID"}},
+                {"signal": "address", "timing": "last_recorded_before_observation"}],
+   "contradictions": []}],
+ "missing": [{"need": "reconciliation"}],
+ "next_actions": [{"action": "reconcile_batch", "effect": "changes_inventory"}, {"action": "leave_unresolved"}]}
+```
+
+A reply without a MAC, from an address that moved from one device to another. A second
+network uses the same address, which changes nothing:
+
+```json
+{"status": "no_safe_match", "established": null,
+ "candidates": [
+   {"device_id": "CURRENT_HOLDER", "assessment": "weak", "supports": [{"signal": "address"}], "contradictions": []},
+   {"device_id": "FORMER_HOLDER", "assessment": "contradicted", "supports": [], "contradictions": [
+     {"reason": "address_on_other_device", "device_ids": ["CURRENT_HOLDER"],
+      "evidence": [{"device_id": "CURRENT_HOLDER", "evidence_id": "EVIDENCE_ID"}]},
+     {"reason": "address_ended_before_observation",
+      "evidence": [{"device_id": "FORMER_HOLDER", "evidence_id": "EVIDENCE_ID"}]}]}],
+ "address_context": {"records": [{"device_id": "OTHER_NETWORK_DEVICE", "origin": "other_scope"}], "omitted_count": 0},
+ "missing": [{"need": "universal_mac"}],
+ "next_actions": [{"action": "leave_unresolved"}, {"action": "collect_neighbor_macs", "effect": "collects"}]}
+```
+
+Limits:
+
+- It explains one observation and reads only stored records.
+- An address-only observation, such as a ping reply without a MAC, never becomes
+  linked later, not even when the same address is identified: new evidence is stored
+  beside it. An SSH observation about the inspected host, such as its hostname, has no
+  MAC either but is tied to the alias. It can become `established` when its own batch
+  is reconciled, or when the same profile inspects that alias again and reconciles.
+- Reconciliation applies a whole batch, not one observation, and other evidence
+  applied first can change the outcome.
+- Assignment times are when Atlas recorded evidence or an operator's statement, not
+  proof of who used the address in between.
+- Scope is judged by stored labels. Two profiles watching the same physical network,
+  or a network whose name or CIDR you changed, count as different scopes. A name and
+  CIDR reused for a different place in one profile count as the same scope.
+- SSH route and neighbor records are refused; use `view=topology`. So are IDs of
+  copies attached to a device, which `view=history` lists.
+- More matching devices in total, or records of one kind, than `limits.result_count`
+  refuses instead of hiding a candidate or conflict, also for an established
+  observation. So does a response over `limits.output_bytes` or an exceeded deadline.
+  `address_context` is the exception: it is a sample with an exact `omitted_count`.
 
 ## Bounds and trust
 

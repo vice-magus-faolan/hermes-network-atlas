@@ -164,6 +164,10 @@ To build inventory without inventing identity:
 - Inspect a host through an SSH alias that your policy authorizes, as described below.
 
 Do not assign an unresolved address to an existing device because the IP matches.
+To see which devices one observation could belong to, why, and what to do next, query
+`{"view":"unresolved","evidence_id":"EVIDENCE_ID"}` with an `id` from the list above.
+The answer is an inference and links nothing; see
+[which device could this be](docs/unresolved-evidence.md#which-device-could-this-be).
 
 ## Machine inventory from an authorized SSH alias
 
