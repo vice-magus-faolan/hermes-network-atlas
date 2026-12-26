@@ -16,6 +16,7 @@ load_package()
 batches = importlib.import_module("atlas_test_plugin.batches")
 config = importlib.import_module("atlas_test_plugin.config")
 core = importlib.import_module("atlas_test_plugin.core")
+discovery = importlib.import_module("atlas_test_plugin.discovery")
 identification = importlib.import_module("atlas_test_plugin.identification")
 reconcile = importlib.import_module("atlas_test_plugin.reconcile")
 ssh_identity = importlib.import_module("atlas_test_plugin.ssh_identity")
@@ -147,10 +148,13 @@ class IdentificationTests(AtlasFixture):
             self.assertFalse(any(entry["established"] for entry in answer["candidates"]))
             self.assertIn("leave_unresolved", self.actions(answer))
             self.assertTrue(answer["missing"])
-        # A saved inspection target could select another host later, so none is ever given.
+        # A saved inspection target or network name could select something else later, so
+        # advice only names stored records, and every suggested lookup answers now.
         for entry in answer["next_actions"]:
-            self.assertNotEqual(entry.get("tool"), "network_inspect")
-            self.assertNotIn("target", entry.get("parameters", {}))
+            self.assertIn(entry.get("tool"), {None, "network_query", "network_reconcile"})
+            self.assertLessEqual(set(entry.get("parameters", {})), {"device_id", "address", "batch_id"})
+            if entry.get("tool") == "network_query":
+                self.assertTrue(self.read({"view": "devices", **entry["parameters"]}, **options).get("devices"))
         return answer
 
     def actions(self, answer):
@@ -237,7 +241,7 @@ class IdentificationTests(AtlasFixture):
         self.assertEqual(self.judged(answer), dict.fromkeys(
             (first, second), ("contradicted", ["address"], ["address_on_other_device"])))
         self.assertEqual(self.actions(answer),
-                         ["leave_unresolved", "review_address_assignments", "collect_neighbor_macs"])
+                         ["leave_unresolved", "review_address_assignments"])
         self.assertEqual({entry["current"]["name"] for entry in answer["candidates"]}, {"First", "Second"})
 
         third, _ = self.known("Third", mac=MAC_A)
@@ -280,7 +284,7 @@ class IdentificationTests(AtlasFixture):
         self.assertEqual((answer["status"], self.judged(answer)),
                          ("no_safe_match", {by_address: ("weak", ["address"], [])}))
         self.assertEqual((self.needs(answer), self.actions(answer)),
-                         (["universal_mac"], ["leave_unresolved", "collect_neighbor_macs"]))
+                         (["universal_mac"], ["leave_unresolved"]))
 
         by_mac, _ = self.known("Private MAC only", mac=PRIVATE_MAC)
         answer = self.explain(self.ping(1, PRIVATE_MAC, IP_B))
@@ -311,7 +315,7 @@ class IdentificationTests(AtlasFixture):
         answer = self.explain(self.ping(1, None, IP_B, apply=True))
         self.assertEqual((answer["status"], answer["candidates"]), ("no_candidate", []))
         self.assertIn("does not prove", answer["meaning"])
-        self.assertEqual(self.actions(answer), ["leave_unresolved", "collect_neighbor_macs"])
+        self.assertEqual(self.actions(answer), ["leave_unresolved"])
 
     def test_inspection_alias_conflicts_and_retirement(self):
         self.update("ssh_alias", ALIAS, now=day(0))
@@ -391,7 +395,7 @@ class IdentificationTests(AtlasFixture):
         # An address-only reply suggests only its own network's holder, and no foreign assignment to end.
         answer = self.explain(self.ping(5, None, IP_A))
         self.assertEqual((self.judged(answer), self.actions(answer)),
-                         ({phone: ("weak", ["address"], [])}, ["leave_unresolved", "collect_neighbor_macs"]))
+                         ({phone: ("weak", ["address"], [])}, ["leave_unresolved"]))
         self.assertTrue(answer["candidates"][0]["current"]["holds_observed_address"])
 
     def test_foreign_or_unplaced_address_alone_suggests_no_device(self):
@@ -682,6 +686,94 @@ class IdentificationTests(AtlasFixture):
         self.assertIn("bounds", self.read({"evidence_id": inspected}, policy=self.limited(1))["error"])
         with patch.object(identification, "mapped_alias", side_effect=ValueError("synthetic failure")):
             self.assertIn("error", self.read({"evidence_id": self.original(pending)}))
+
+    def foreign_alias(self, device, profile):
+        """Another profile sharing this store associates its own alias with the device."""
+        policy = config.validate_policy(
+            {**self.raw, "store": {"shared_sqlite_path": str(self.policy.database)}}, self.home / profile)
+        with storage.Store(policy, writable=True) as store:
+            core.apply_update(store, updates.operator_update(
+                {"device_id": device, "field": "ssh_alias", "value": ALIAS}, policy), now=day(0))
+
+    def test_other_profiles_aliases_remove_an_access_review_that_would_refuse(self):
+        self.update("ssh_alias", ALIAS, now=day(0))
+        batch, small = self.ssh(1, hostname="router"), self.limited(2)
+        self.foreign_alias(self.device, "second")
+        # One local and one foreign alias fit a bound of two; explain() also runs the lookup.
+        fits = self.explain(batch, "hostname", policy=small)
+        self.assertEqual(self.actions(fits), ["reconcile_batch", "review_inspection_access", "leave_unresolved"])
+        review, = self.reviews(fits)
+
+        # The local alias is unchanged, but the device query counts every profile's aliases.
+        self.foreign_alias(self.device, "third")
+        self.assertIn("bounds", self.read({"view": "devices", **review["parameters"]}, policy=small)["error"])
+        answer = self.explain(batch, "hostname", policy=small)
+        self.assertEqual((answer["status"], answer["candidates"], answer["missing"]),
+                         (fits["status"], fits["candidates"], fits["missing"]))
+        self.assertEqual(self.actions(answer), ["reconcile_batch", "leave_unresolved"])
+        self.assertNotIn(str(self.home / "third"), json.dumps(answer))
+        self.assertEqual(self.reviews(self.explain(batch, "hostname", policy=self.limited(3))), [review])
+
+    def test_device_lookups_over_a_record_bound_are_not_suggested(self):
+        small = self.limited(3)
+        first, _ = self.known("First", mac=MAC_A, address=IP_A)
+        self.known("Second", mac=MAC_B, address=IP_A)
+        conflict, linked = self.ping(5, None, IP_A), self.ping(5, MAC_A, IP_A, apply=True)
+        for number in range(3):
+            self.foreign_alias(first, f"profile-{number}")
+        self.assertEqual(self.actions(self.explain(conflict, policy=small)),
+                         ["leave_unresolved", "review_address_assignments"])
+        self.assertEqual(self.actions(self.explain(linked, policy=small)), ["read_device"])
+        # One holder over the bound makes the address query refuse for all of them.
+        self.foreign_alias(first, "profile-3")
+        for params in ({"device_id": first}, {"address": IP_A}):
+            self.assertIn("bounds", self.read({"view": "devices", **params}, policy=small)["error"])
+        self.assertEqual(self.actions(self.explain(conflict, policy=small)), ["leave_unresolved"])
+        answer = self.explain(linked, policy=small)
+        self.assertEqual((answer["status"], answer["established"]["device_id"], answer["next_actions"]),
+                         ("established", first, []))
+
+        def addresses(number):
+            self.ping(6, MAC_C, f"192.0.2.{100 + number}", apply=True)
+        def interfaces(number):
+            core.add_interface(self.store, self.owner(MAC_D), f"extra{number}", now=day(6))
+        for mac, address, add in ((MAC_C, "192.0.2.30", addresses), (MAC_D, "192.0.2.40", interfaces)):
+            with self.subTest(records=add.__name__):
+                batch = self.ping(5, mac, address, apply=True)
+                for number in range(2):
+                    add(number)
+                self.assertEqual(self.actions(self.explain(batch, policy=small)), ["read_device"])
+                add(2)
+                self.assertIn("bounds", self.read(
+                    {"view": "devices", "device_id": self.owner(mac)}, policy=small)["error"])
+                self.assertEqual(self.actions(self.explain(batch, policy=small)), [])
+
+    def test_a_network_name_given_another_cidr_is_never_offered_for_collection(self):
+        reply, pending = self.ping(1, None, IP_A), self.ping(1, MAC_A, IP_A)
+        saved = self.explain(reply)
+        apply, _ = self.explain(pending)["next_actions"]
+        replaced = config.validate_policy({**self.raw, "networks": {
+            "lab": {**self.raw["networks"]["lab"], "cidr": "198.51.100.0/24"}}}, self.home)
+        # Discovery binds only a name, so the same request now means another network. Nothing is collected here.
+        request = {"network": "lab", "mode": "passive"}
+        self.assertEqual([discovery.validate_request(request, policy)[0].cidr for policy in (self.policy, replaced)],
+                         ["192.0.2.0/24", "198.51.100.0/24"])
+        for policy, unchanged in ((self.policy, True), (replaced, False)):
+            with self.subTest(unchanged=unchanged):
+                answer = self.explain(reply, policy=policy)
+                self.assertEqual((answer, self.actions(answer)), (saved, ["leave_unresolved"]))
+                need, = answer["missing"]
+                for text in ("universal MAC", "configured_scopes (view=status)", "batch.scope_value"):
+                    self.assertIn(text, need["meaning"])
+                # The check it describes tells the two networks apart.
+                scope, = self.read({"view": "status"}, policy=policy)["configured_scopes"]
+                batch = self.read({"evidence_id": self.original(reply)}, policy=policy)["evidence"][0]["batch"]
+                self.assertEqual((scope["name"], scope["cidr"] == batch["scope_value"]),
+                                 (batch["scope_name"], unchanged))
+        # A saved reconcile action names the stored batch, which its receiver does check against the scope.
+        self.assertNotIn("reconcile_batch", self.actions(self.explain(pending, policy=replaced)))
+        refused = json.loads(tools.Handlers(lambda: replaced).reconcile(apply["parameters"]))
+        self.assertIn("stored scope no longer matches", refused["error"])
 
     def test_shared_profile_reads_the_explanation_without_gaining_authority(self):
         self.ping(0, MAC_A, IP_A, apply=True)

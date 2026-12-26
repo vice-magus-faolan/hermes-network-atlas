@@ -358,7 +358,11 @@ def _missing(item: dict, signals: Signals, usable: bool) -> list[dict]:
     """Name what the existing rules still need; never suggest that more weak evidence is enough."""
     identity = (
         ("universal_mac", item["subject_anchor"]["kind"] == "unresolved",
-         "The observation reported no MAC. An address alone cannot identify a device."),
+         "The observation reported no MAC. An address alone cannot identify a device. Later evidence with a universal "
+         "MAC from the same network could suggest one, but never relabels this observation. Discovery selects a "
+         "network by name only, and a name can be given another CIDR. Before any separate collection, check that the "
+         "network's CIDR in configured_scopes (view=status) is still this observation's batch.scope_value; if not, "
+         "collecting would describe a different network."),
         ("universal_mac", signals.mac is not None and not signals.stable,
          "The observed MAC is private/randomized or otherwise not a stable identity."),
         ("unique_interface", signals.stable and (signals.repeated_in_batch or len(signals.interfaces) > 1),
@@ -411,35 +415,48 @@ def _has_inspection_alias(store: Store, device: str) -> bool:
     return True
 
 
-def _optional_actions(store: Store, item: dict, signals: Signals, candidates: list) -> list[dict]:
-    """Supported ways to learn more. Each is a separate explicit request under current policy.
+def _device_query_refuses(store: Store, device: str) -> bool:
+    """Whether query.device_detail already has more records of this device than it may list.
 
-    Advice can be followed long after this snapshot. An inspection target is read as an
-    alias first, so a saved device ID could by then select another host. No target is
-    given: the device query matches only the ID, whatever aliases policy has gained.
+    It lists aliases from every profile sharing the store, not only the local ones that
+    mapped_alias checks. Each lookup reads at most one record past the bound. False is no
+    promise: the query also bounds facts, relations, address conflicts, bytes and time.
     """
-    batch, result = item["batch"], []
-    if len(_current_holders(signals)) > 1:
+    def exceeds(table: str, column: str, value: str) -> bool:
+        return store.connection.execute(f"SELECT 1 FROM {table} WHERE {column}=? LIMIT 1 OFFSET ?",
+                                        (value, store.policy.limits.result_count)).fetchone() is not None
+    if exceeds("aliases", "device_id", device) or exceeds("interfaces", "device_id", device):
+        return True
+    return any(exceeds("addresses", "interface_id", row["id"])
+               for row in _rows(store, "SELECT id FROM interfaces WHERE device_id=?", (device,)))
+
+
+def _optional_actions(store: Store, item: dict, signals: Signals, candidates: list) -> list[dict]:
+    """Read-only ways to learn more. Each is a separate explicit request under current policy.
+
+    Advice can be followed long after this snapshot, so it names only stored records. An
+    inspection target is read as an alias first, and discovery selects a network by name
+    alone: by then either could reach something else. The device query matches only the ID,
+    whatever aliases policy has gained. A lookup already known to refuse is left out.
+    """
+    result = []
+    # The address query answers for every current holder on any network, or refuses for all of them.
+    if len(_current_holders(signals)) > 1 and not any(
+            _device_query_refuses(store, device) for device in item["current_address_candidate_device_ids"]):
         result.append({"action": "review_address_assignments", "effect": "read_only", "tool": "network_query",
                        "parameters": {"address": item["address"]}, "why":
                        "Several of these candidates currently hold this address in the observation's own scope. This "
                        "lists every device holding it, on any network. The conflict is no reason to end an assignment: "
                        "one assignment can span networks, and address_context is a sample that cannot rule that out."})
-    reviewable = [entry["device_id"] for entry in candidates if _has_inspection_alias(store, entry["device_id"])]
-    result += [{"action": "review_inspection_access", "effect": "read_only", "tool": "network_query",
-                "parameters": {"device_id": device}, "why":
-                "Shows this device's SSH aliases and whether policy authorizes them now; it inspects nothing. Before "
-                "any separate inspection, verify independently which host the alias reaches now. Do not use the device "
-                "ID as the target: it selects another host if policy authorizes an alias with the same spelling."}
-               for device in reviewable[:MAX_ACCESS_REVIEWS]]
-    if (batch["local_policy_context"] and batch["collector"] == "ping" and signals.mac is None
-            and any(network.passive and (network.name, network.cidr) == (batch["scope_name"], batch["scope_value"])
-                    for network in store.policy.networks)):
-        result.append({"action": "collect_neighbor_macs", "effect": "collects", "tool": "network_discover",
-                       "parameters": {"network": batch["scope_name"], "mode": "passive"}, "why":
-                       "This host's neighbor cache may hold a MAC for the address. A result is new evidence; "
-                       "it does not relabel this observation."})
-    return result
+    reviewable = [entry["device_id"] for entry in candidates if _has_inspection_alias(store, entry["device_id"])
+                  and not _device_query_refuses(store, entry["device_id"])]
+    return result + [
+        {"action": "review_inspection_access", "effect": "read_only", "tool": "network_query",
+         "parameters": {"device_id": device}, "why":
+         "Shows this device's SSH aliases and whether policy authorizes them now; it inspects nothing. Before "
+         "any separate inspection, verify independently which host the alias reaches now. Do not use the device "
+         "ID as the target: it selects another host if policy authorizes an alias with the same spelling."}
+        for device in reviewable[:MAX_ACCESS_REVIEWS]]
 
 
 def _next_actions(store: Store, item: dict, signals: Signals, candidates: list, status: str) -> list[dict]:
@@ -482,7 +499,7 @@ def identify(store: Store, item: dict, now: datetime) -> dict:
                     **established, "current": current,
                     "contradictions": _contradictions(store, signals, device, supports, current, now)},
                 "candidates": [], "address_context": _address_context(store, item),
-                "missing": [], "next_actions": [
+                "missing": [], "next_actions": [] if _device_query_refuses(store, device) else [
                     {"action": "read_device", "effect": "read_only", "tool": "network_query",
                      "parameters": {"device_id": device}, "why": "Shows the device's present inventory record."}]}
     usable, named = _rule(item, signals)

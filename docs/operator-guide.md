@@ -727,6 +727,12 @@ hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","eviden
    - `leave_unresolved`: do nothing. That is a normal result for an address without a
      MAC or a phone using a private MAC.
 
+   A lookup that stored records already make too large is not suggested. No answer
+   suggests a collection: `discover` takes only a network name, which may have a
+   different CIDR by then. If more evidence would help, first check that the name's
+   `cidr` in `configured_scopes` (`view=status`) equals the observation's
+   `batch.scope_value`.
+
 An address-only reply stays unlinked for good. An SSH inspection result can still
 resolve later, through its alias in the profile that inspected it. A profile sharing
 the store sees that profile's alias association, not its own.

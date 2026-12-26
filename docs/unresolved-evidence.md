@@ -268,7 +268,7 @@ the store asks; the reader's own mapping of the same alias name is not used.
 
 `missing` says what the identity rules still need. `next_actions` lists supported
 actions, the preferred one first; `effect` says whether an action is `read_only`,
-`collects`, `changes_inventory` or does nothing (`none`). The query runs none of
+`changes_inventory` or does nothing (`none`). The query runs none of
 them. It suggests only what the current profile's policy allows, and each action
 checks policy again when you request it. `leave_unresolved` is always available
 until the observation is established. It comes first when there is no supported
@@ -291,13 +291,33 @@ host once an alias with the same spelling is authorized. If you decide to inspec
 An inspection reports what the host has now, not who sent the older observation. The
 action is left out when the device has no single authorized alias of its own, or when
 more aliases are stored than `limits.result_count` lets Atlas check, including old ones
-you no longer authorize. The rest of the answer is unaffected.
+you no longer authorize and those of other profiles sharing the store. The rest of the
+answer is unaffected.
 
 `review_address_assignments` is also read-only. It lists every device that currently
 holds the address, on any network. Do not end an assignment because of this conflict:
 one assignment can span several networks, and ending it ends it for all of them.
 `address_context` is a sample of recorded evidence, so it cannot show that an
 assignment belongs to one network only. Leaving the conflict in place is safe.
+
+`read_device` is the only action for an established observation. All three device
+lookups are left out when a device they would return already has more aliases,
+interfaces or addresses on one interface than `limits.result_count`, because the device
+query would refuse. An established answer can then have no `next_actions`; read that
+device with `view=history` instead. A suggested lookup can still refuse for another
+limit, such as `limits.output_bytes`, or because records were added since.
+
+The answer never suggests a collection. `network_discover` takes only a network name,
+and a name can be given another CIDR after you read the answer. If the observation has
+no MAC, evidence with a universal MAC from the same network could help. Before you
+decide to collect it:
+
+1. Read `configured_scopes` in `view=status` and find the observation's
+   `batch.scope_name`.
+2. Compare its `cidr` with the observation's `batch.scope_value`. If they differ, or the
+   name now means another place, do not collect for this question.
+3. Request the collection separately. The result is new evidence and never links this
+   observation.
 
 Shortened synthetic answers. A pending ping reply with a universal MAC that is
 already recorded on one device:
@@ -326,7 +346,7 @@ network uses the same address, which changes nothing:
       "evidence": [{"device_id": "FORMER_HOLDER", "evidence_id": "EVIDENCE_ID"}]}]}],
  "address_context": {"records": [{"device_id": "OTHER_NETWORK_DEVICE", "origin": "other_scope"}], "omitted_count": 0},
  "missing": [{"need": "universal_mac"}],
- "next_actions": [{"action": "leave_unresolved"}, {"action": "collect_neighbor_macs", "effect": "collects"}]}
+ "next_actions": [{"action": "leave_unresolved", "effect": "none"}]}
 ```
 
 Limits:
