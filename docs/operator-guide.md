@@ -707,8 +707,8 @@ hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","eviden
    in `candidates` is inference.
 2. Compare each candidate's `supports` and `contradictions`, then `missing`. Both cite
    stored evidence IDs.
-3. Read `address_context` as background only. It lists devices recorded at the same
-   address on another network, or by hand without a network; they are not counted.
+3. Read `address_context` as background only. Each record is one observation of the same
+   address on another network, or made by hand without a network; none are counted.
 4. Take the first of `next_actions` that you agree with. For `reconcile_batch`, run
    `hermes -p PROFILE network-atlas reconcile --batch-id BATCH_ID`, then repeat the
    query. For `inspect_candidate`, pass its `target` exactly as given. For

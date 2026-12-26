@@ -9,6 +9,10 @@ from .errors import RequestError
 from .storage import Store
 
 
+class AliasBoundError(ValueError):
+    """More alias records are stored than one lookup may read, so no target is proven unambiguous."""
+
+
 def _alias_candidates(store: Store, alias: str, limit: int) -> list[str]:
     """Only this context's operator/qualified direct alias mappings anchor a device."""
     rows = store.connection.execute("""SELECT DISTINCT a.device_id FROM aliases a JOIN observations o
@@ -22,7 +26,7 @@ def alias_candidates(store: Store, alias: str) -> list[str]:
     """Enumerate complete candidate identities or refuse an oversized result."""
     candidates = _alias_candidates(store, alias, store.policy.limits.result_count + 1)
     if len(candidates) > store.policy.limits.result_count:
-        raise ValueError("alias candidates exceed bound")
+        raise AliasBoundError("alias candidates exceed bound")
     return candidates
 
 
@@ -38,7 +42,7 @@ def mapped_alias(store: Store, device: str) -> str:
         "SELECT alias FROM aliases WHERE device_id=? AND policy_context=? ORDER BY alias LIMIT ?",
                                     (device, str(store.policy.home), store.policy.limits.result_count + 1)).fetchall()
     if len(rows) > store.policy.limits.result_count:
-        raise ValueError("device alias count exceeds bound")
+        raise AliasBoundError("device alias count exceeds bound")
     eligible = [row[0] for row in rows if row[0] in store.policy.authorized_aliases
                 and alias_candidates(store, row[0]) == [device]]
     if len(eligible) != 1:

@@ -16,10 +16,12 @@ load_package()
 batches = importlib.import_module("atlas_test_plugin.batches")
 config = importlib.import_module("atlas_test_plugin.config")
 core = importlib.import_module("atlas_test_plugin.core")
+identification = importlib.import_module("atlas_test_plugin.identification")
 reconcile = importlib.import_module("atlas_test_plugin.reconcile")
 ssh_identity = importlib.import_module("atlas_test_plugin.ssh_identity")
 storage = importlib.import_module("atlas_test_plugin.storage")
 tools = importlib.import_module("atlas_test_plugin.tools")
+updates = importlib.import_module("atlas_test_plugin.updates")
 
 MAC_A, MAC_B, MAC_C = ("00:11:22:33:44:0a", "00:11:22:33:44:0b", "00:11:22:33:44:0c")
 MAC_D, MAC_E = "00:11:22:33:44:0d", "00:11:22:33:44:0e"
@@ -92,6 +94,9 @@ class IdentificationTests(AtlasFixture):
         """Another profile sharing this store, with a same-named network and the same private range."""
         return config.validate_policy(
             {**self.raw, "store": {"shared_sqlite_path": str(self.policy.database)}}, self.home / "second")
+
+    def limited(self, count):
+        return replace(self.policy, limits=replace(self.policy.limits, result_count=count))
 
     def stored(self, evidence_id):
         return self.store.connection.execute("SELECT * FROM observations WHERE id=?", (evidence_id,)).fetchone()
@@ -357,7 +362,7 @@ class IdentificationTests(AtlasFixture):
             name: self.raw["networks"]["lab"] for name in ("lab", "site-b")}}, self.home)
         phone, _ = self.known("Phone", mac=MAC_A, address=IP_A, private_mac=PRIVATE_MAC)
         alone = self.explain(self.ping(5, PRIVATE_MAC, IP_A))
-        self.assertEqual((alone["status"], alone["address_context"]["assignments"]), ("supported_candidate", []))
+        self.assertEqual((alone["status"], alone["address_context"]["records"]), ("supported_candidate", []))
         # The same private address in another profile, and in another network of this profile.
         self.ping(1, MAC_B, IP_A, apply=True, policy=self.second_profile())
         self.ping(2, MAC_C, IP_A, apply=True, policy=site, network="site-b")
@@ -370,8 +375,8 @@ class IdentificationTests(AtlasFixture):
                          (alone["status"], alone["candidates"], alone["next_actions"]))
         shown = answer["address_context"]
         self.assertEqual({entry["device_id"]: (entry["evidence"]["policy_context"], entry["evidence"]["scope_name"])
-                          for entry in shown["assignments"]}, elsewhere)
-        self.assertEqual(({entry["origin"] for entry in shown["assignments"]}, shown["omitted_count"]),
+                          for entry in shown["records"]}, elsewhere)
+        self.assertEqual(({entry["origin"] for entry in shown["records"]}, shown["omitted_count"]),
                          ({"other_scope"}, 0))
         self.assertIn("neither support nor contradict", shown["meaning"])
         # The ordinary evidence item keeps listing every current holder, as before.
@@ -396,7 +401,7 @@ class IdentificationTests(AtlasFixture):
                 self.assertEqual((answer["status"], answer["candidates"], self.needs(answer)),
                                  ("no_candidate", [], [needs]))
                 self.assertEqual({entry["device_id"]: entry["origin"]
-                                  for entry in answer["address_context"]["assignments"]},
+                                  for entry in answer["address_context"]["records"]},
                                  {self.owner(MAC_B): "other_scope", operator: "not_recorded"})
         self.assertIn("would record a new device", answer["next_actions"][0]["why"])
         # A universal MAC still identifies its device on any network.
@@ -408,7 +413,7 @@ class IdentificationTests(AtlasFixture):
             self.ping(1, f"00:11:22:33:55:{number:02x}", IP_A, apply=True, policy=second)
         small = replace(self.policy, limits=replace(self.policy.limits, result_count=10))
         shown = self.explain(self.ping(2, None, IP_A), policy=small)["address_context"]
-        self.assertEqual((len(shown["assignments"]), shown["omitted_count"]), (5, 3))
+        self.assertEqual((len(shown["records"]), shown["omitted_count"]), (5, 3))
 
     def test_one_assignment_seen_on_two_networks_counts_only_its_own_evidence(self):
         first = self.ping(0, MAC_A, IP_A, apply=True)
@@ -419,6 +424,82 @@ class IdentificationTests(AtlasFixture):
         self.assertEqual((support["timing"], support["last_seen"], support["evidence"]["batch_id"]),
                          ("last_recorded_before_observation", storage.timestamp(day(0)), first))
         self.assertNotEqual(support["evidence"]["batch_id"], later)
+
+    def test_context_accounts_for_every_foreign_observation_of_a_shared_assignment(self):
+        second = self.second_profile()
+        self.ping(0, MAC_A, IP_A, apply=True)
+        reply = self.ping(2, None, IP_A)
+        alone = self.explain(reply)
+        self.assertEqual((alone["address_context"]["omitted_count"], alone["status"]), (0, "no_safe_match"))
+        foreign = [self.ping(number, MAC_A, IP_A, apply=True, policy=second) for number in range(3, 6)]
+        self.assertEqual(self.store.connection.execute("SELECT COUNT(*) FROM addresses").fetchone()[0], 1)
+        answer = self.explain(reply, policy=self.limited(2))
+        shown = answer["address_context"]
+        self.assertEqual(shown["omitted_count"], 1)
+        self.assertEqual([(entry["device_id"], entry["origin"], entry["evidence"]["batch_id"],
+                           entry["evidence"]["policy_context"], entry["evidence"]["observed_at"])
+                          for entry in shown["records"]],
+                         [(self.owner(MAC_A), "other_scope", foreign[index], str(self.home / "second"),
+                           storage.timestamp(day(index + 3))) for index in (2, 1)])
+        # Only this scope's evidence is judged: same support, times, stored IDs and advice as before.
+        self.assertEqual((self.judged(answer), answer["candidates"][0]["supports"], answer["next_actions"]),
+                         (self.judged(alone), alone["candidates"][0]["supports"], alone["next_actions"]))
+
+        foreign += [self.ping(number, MAC_A, IP_A, apply=True, policy=second) for number in range(6, 10)]
+        shown = self.explain(reply)["address_context"]
+        self.assertEqual((shown["omitted_count"], [entry["evidence"]["batch_id"] for entry in shown["records"]]),
+                         (2, foreign[:1:-1]))
+
+    def test_context_counts_repeated_foreign_and_unplaced_records_once_each(self):
+        for number in range(1, 4):
+            self.ping(number, MAC_B, IP_B, apply=True, policy=self.second_profile())
+        reply = self.ping(5, None, IP_B)
+        shown = self.explain(reply, policy=self.limited(1))["address_context"]
+        self.assertEqual((shown["omitted_count"], len(shown["records"])), (2, 1))
+
+        # An operator's address has one observation without a network.
+        interface = core.add_interface(self.store, self.device, "eth0", MAC_C, now=day(0))
+        by_hand = core.add_address(self.store, interface, IP_B, 24, now=day(4))
+        # A stored assignment may have no address observation attached; it is still one record.
+        name = self.store.connection.execute(
+            "SELECT id FROM observations WHERE entity_id=? AND field='name'", (interface,)).fetchone()[0]
+        with self.store.transaction():
+            self.store.connection.execute(
+                "INSERT INTO addresses VALUES (?,?,?,?,?,?,?,?,?,NULL)",
+                ("bare", interface, IP_B, 32, 4, "user", storage.timestamp(day(0)), storage.timestamp(day(0)), name))
+        def origins():
+            context = self.explain(reply)["address_context"]
+            self.assertEqual(context["omitted_count"], 0)
+            return [(entry["assignment_id"], entry["origin"]) for entry in context["records"]]
+        foreign = self.store.connection.execute(
+            "SELECT a.id FROM addresses a JOIN interfaces i ON i.id=a.interface_id WHERE i.mac_address=?",
+            (MAC_B,)).fetchone()[0]
+        seen = [(foreign, "other_scope")] * 3
+        self.assertEqual(origins(), [(by_hand, "not_recorded"), *seen, ("bare", "not_recorded")])
+        # Ended assignments follow active ones, however recent they are.
+        core.end_address(self.store, by_hand, now=day(6))
+        self.assertEqual(origins(), [*seen, ("bare", "not_recorded"), (by_hand, "not_recorded")])
+        self.assertEqual(self.explain(reply)["candidates"], [])
+
+    def test_established_and_candidate_answers_share_one_device_bound(self):
+        holder, _ = self.known("Address holder", mac=MAC_B, address=IP_A)
+        first = self.ping(1, MAC_A, IP_A)
+        self.ping(2, MAC_A, IP_B, apply=True)
+        owner, _ = self.known("MAC owner", mac=MAC_C)
+        pending = self.ping(3, MAC_C, IP_A)
+
+        # Two devices, each matching a different signal, fit a bound of two.
+        settled = self.explain(first, policy=self.limited(2))["established"]
+        self.assertEqual((settled["device_id"], settled["identity_state"]),
+                         (self.owner(MAC_A), "subsequently_resolved"))
+        self.assertEqual([(entry["reason"], entry["device_ids"]) for entry in settled["contradictions"]],
+                         [("address_on_other_device", [holder])])
+        self.assertEqual(set(self.judged(self.explain(pending, policy=self.limited(2)))), {owner, holder})
+        # A bound of one refuses both instead of dropping the conflicting device.
+        for batch in (pending, first):
+            with self.subTest(batch=batch):
+                refused = self.read({"evidence_id": self.original(batch)}, policy=self.limited(1))
+                self.assertIn("bounds", refused.get("error", "answered"))
 
     def test_contradictions_cite_the_records_they_rest_on(self):
         holder, assignment = self.known("Holder", mac=MAC_A, address=IP_A)
@@ -516,6 +597,42 @@ class IdentificationTests(AtlasFixture):
         other, _ = self.known("Other")
         self.update("ssh_alias", ALIAS, device=other, now=day(0))
         self.assertEqual(target(ALIAS, self.device), [])
+
+    def test_too_many_stored_aliases_remove_only_the_inspection(self):
+        device, _ = self.known("Router", mac=MAC_A)
+        # The old aliases were recorded while an earlier policy still authorized them.
+        earlier = config.validate_policy({**self.raw, "ssh": {"enabled": True, "hosts": {
+            alias: {"alias": alias, "inspect": True} for alias in (ALIAS, "old-one", "old-two")}}}, self.home)
+        with storage.Store(earlier, writable=True) as store:
+            for alias in earlier.authorized_aliases:
+                core.apply_update(store, updates.operator_update(
+                    {"device_id": device, "field": "ssh_alias", "value": alias}, earlier), now=day(0))
+        pending = self.ping(1, MAC_A, IP_A)
+        fits = self.explain(pending, policy=self.limited(3))
+        self.assertEqual(self.actions(fits), ["reconcile_batch", "inspect_candidate", "leave_unresolved"])
+
+        # Two of the three aliases are no longer authorized, but they still exceed a bound of two.
+        small = self.limited(2)
+        self.assertNotIn("error", self.read({"evidence_id": self.original(pending)}, policy=small))
+        answer = self.explain(pending, policy=small)
+        self.assertEqual((answer["status"], answer["candidates"]), ("supported_candidate", fits["candidates"]))
+        self.assertEqual(self.actions(answer), ["reconcile_batch", "leave_unresolved"])
+        # Inspection itself keeps refusing that device.
+        with self.assertRaisesRegex(ValueError, "alias count exceeds bound"):
+            ssh_identity.resolve_target(small, {"target": device}, time.monotonic() + 5)
+
+        # One alias stored for more devices than the bound is just as unsafe to suggest.
+        other, _ = self.known("Other", mac=MAC_B)
+        self.update("ssh_alias", ALIAS, device=other, now=day(0))
+        answer = self.explain(self.ping(1, MAC_B, IP_B), policy=self.limited(1))
+        self.assertEqual((self.judged(answer), self.actions(answer)),
+                         ({other: ("meets_identity_rule", ["universal_mac"], [])},
+                          ["reconcile_batch", "leave_unresolved"]))
+        # As identity evidence, the same overflow still refuses, and so does any unrelated failure.
+        inspected = self.original(self.ssh(1, hostname="router"), "hostname")
+        self.assertIn("bounds", self.read({"evidence_id": inspected}, policy=self.limited(1))["error"])
+        with patch.object(identification, "mapped_alias", side_effect=ValueError("synthetic failure")):
+            self.assertIn("error", self.read({"evidence_id": self.original(pending)}))
 
     def test_shared_profile_reads_the_explanation_without_gaining_authority(self):
         self.ping(0, MAC_A, IP_A, apply=True)

@@ -17,7 +17,7 @@ from .batches import reconciliation_scopes
 from .errors import RequestError
 from .facts import freshness, selected_facts
 from .identity import mac_address
-from .ssh_identity import mapped_alias
+from .ssh_identity import AliasBoundError, mapped_alias
 from .storage import Store, encode
 
 MAX_INSPECTIONS = 5
@@ -120,31 +120,33 @@ def _assignments(store: Store, item: dict) -> list[dict]:
 
 
 def _address_context(store: Store, item: dict) -> dict:
-    """Sample the records of this address that cannot be placed in the observation's scope.
+    """Sample the observations of this address that _assignments leaves out.
 
-    They never count, so a sample with an exact omitted count hides no candidate or conflict.
+    Each excluded observation is one record, even when its assignment also has evidence
+    from the observation's own scope. The outer join keeps an assignment without any
+    attached observation as one record. None of them count, so a sample with an exact
+    omitted count hides no candidate or conflict.
     """
     rows, total = [], 0
     if item["address"]:
-        source = (" FROM addresses a JOIN interfaces i ON i.id=a.interface_id WHERE a.address=? AND NOT EXISTS ("
-                  "SELECT 1 FROM observations o JOIN batches b ON b.id=o.batch_id "
-                  "WHERE o.subject_kind='address' AND o.entity_id=a.id AND " + SAME_SCOPE + ")")
+        source = (" FROM addresses a JOIN interfaces i ON i.id=a.interface_id "
+                  "LEFT JOIN observations o ON o.subject_kind='address' AND o.entity_id=a.id "
+                  "LEFT JOIN batches b ON b.id=o.batch_id "
+                  "WHERE a.address=? AND COALESCE(NOT (" + SAME_SCOPE + "),1)")
         bindings = (item["address"], *_scope(item["batch"]))
         total = store.connection.execute("SELECT COUNT(*)" + source, bindings).fetchone()[0]
         rows = store.connection.execute(
-            "SELECT i.device_id,a.id AS assignment_id,a.first_seen,a.last_seen,a.ended_at,a.observation_id" + source +
-            " ORDER BY a.ended_at IS NOT NULL,a.last_seen DESC,a.id LIMIT ?",
+            "SELECT i.device_id,a.id AS assignment_id,a.ended_at,b.id AS batch_id,"
+            "COALESCE(o.id,a.observation_id) AS evidence_id" + source +
+            " ORDER BY a.ended_at IS NOT NULL,COALESCE(o.observed_at,a.last_seen) DESC,a.id,o.id LIMIT ?",
             (*bindings, min(MAX_ADDRESS_CONTEXT, store.policy.limits.result_count))).fetchall()
-    assignments = []
-    for row in rows:
-        evidence = _evidence(store, row["observation_id"])
-        assignments.append({
-            **{key: row[key] for key in ("device_id", "assignment_id", "first_seen", "last_seen", "ended_at")},
-            "origin": "other_scope" if evidence and evidence["batch_id"] else "not_recorded", "evidence": evidence})
-    return {"meaning": "Other records of the observed address, from another profile, network or inspection "
+    records = [{**{key: row[key] for key in ("device_id", "assignment_id", "ended_at")},
+                "origin": "other_scope" if row["batch_id"] else "not_recorded",
+                "evidence": _evidence(store, row["evidence_id"])} for row in rows]
+    return {"meaning": "Other observations of this address, from another profile, network or inspection "
                        "(other_scope) or without a recorded network (not_recorded). They may describe a different "
                        "network, so they neither support nor contradict any device here.",
-            "assignments": assignments, "omitted_count": total - len(rows)}
+            "records": records, "omitted_count": total - len(rows)}
 
 
 def _local_host(store: Store, batch: str) -> list:
@@ -215,7 +217,10 @@ def _mac_evidence(store: Store, interface: str, mac: str) -> dict | None:
 
 
 def _supports(store: Store, signals: Signals) -> dict[str, list]:
-    """Group matching records by device. A former address holder is listed without support."""
+    """Group matching records by device. A former address holder is listed without support.
+
+    Each kind of match is already bounded; together they may still name too many devices.
+    """
     found = {}
     def add(device, kind, evidence, **detail):
         found.setdefault(device, []).append(
@@ -234,6 +239,8 @@ def _supports(store: Store, signals: Signals) -> dict[str, list]:
                 **{key: row[key] for key in ("timing", "first_seen", "last_seen", "ended_at")})
     for row in signals.hostname_devices:
         add(row["device_id"], "hostname", _evidence(store, row["observation_id"]))
+    if len(found) > store.policy.limits.result_count:
+        raise ValueError("identity candidates exceed configured detail bound")
     return found
 
 
@@ -335,8 +342,6 @@ def _current_holders(signals: Signals) -> set[str]:
 
 def _candidates(store: Store, signals: Signals, named: str | None, now: datetime) -> list[dict]:
     result, supports = [], _supports(store, signals)
-    if len(supports) > store.policy.limits.result_count:
-        raise ValueError("identity candidates exceed configured detail bound")
     for device, own in supports.items():
         current = _current(store, signals, device, now)
         contradictions = _contradictions(store, signals, device, supports, current, now)
@@ -395,10 +400,12 @@ def _inspection_target(store: Store, device: str) -> str | None:
 
     Inspection reads a target as an alias first. A device ID that is also an
     authorized alias would reach that alias's host, so use the device's own alias.
+    Inspection would refuse a device without one provable alias, so suggest nothing;
+    an optional action must not cost the answer. Other failures still refuse the query.
     """
     try:
         alias = mapped_alias(store, device)
-    except RequestError:
+    except (RequestError, AliasBoundError):
         return None
     return alias if device in store.policy.authorized_aliases else device
 
