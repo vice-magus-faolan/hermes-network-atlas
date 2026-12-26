@@ -705,11 +705,19 @@ hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","eviden
 
 1. Read `identification.status`. Only `established` is a recorded link; every entry
    in `candidates` is inference.
-2. Compare each candidate's `supports` and `contradictions`, then `missing`.
-3. Take the first of `next_actions` that you agree with. For `reconcile_batch`, run
+2. Compare each candidate's `supports` and `contradictions`, then `missing`. Both cite
+   stored evidence IDs.
+3. Read `address_context` as background only. It lists devices recorded at the same
+   address on another network, or by hand without a network; they are not counted.
+4. Take the first of `next_actions` that you agree with. For `reconcile_batch`, run
    `hermes -p PROFILE network-atlas reconcile --batch-id BATCH_ID`, then repeat the
-   query. For `leave_unresolved`, do nothing: that is a normal result for an address
-   without a MAC or a phone using a private MAC.
+   query. For `inspect_candidate`, pass its `target` exactly as given. For
+   `leave_unresolved`, do nothing: that is a normal result for an address without a
+   MAC or a phone using a private MAC.
+
+An address-only reply stays unlinked for good. An SSH inspection result can still
+resolve later, through its alias in the profile that inspected it. A profile sharing
+the store sees that profile's alias association, not its own.
 
 The query changes nothing and collects nothing. See
 [which device could this be](unresolved-evidence.md#which-device-could-this-be)

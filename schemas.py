@@ -36,7 +36,8 @@ QUERY_SCHEMA = {
                             "description": (
                 "Unresolved view only, without other filters: id of one listed observation. Returns candidate "
                 "devices with support, contradictions, missing evidence and next actions. Candidates are "
-                "inference, never an established link; leaving it unresolved is a valid answer.")},
+                "inference, never an established link; leaving it unresolved is a valid answer. address_context "
+                "lists the same address on other or unknown networks: background, not candidates.")},
             **{key: {"type": "string", "maxLength": 4096} for key in
                ("device_id", "name", "address", "device_type", "status", "access_method",
                 "relationship", "related_to", "text")},

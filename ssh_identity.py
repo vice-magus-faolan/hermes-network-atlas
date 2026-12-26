@@ -31,7 +31,8 @@ def alias_is_ambiguous(store: Store, alias: str) -> bool:
     return len(_alias_candidates(store, alias, 2)) > 1
 
 
-def _mapped_alias(store: Store, device: str) -> str:
+def mapped_alias(store: Store, device: str) -> str:
+    """Return the one authorized alias that names only this device, or refuse."""
     store.require("devices", device, field="target")
     rows = store.connection.execute(
         "SELECT alias FROM aliases WHERE device_id=? AND policy_context=? ORDER BY alias LIMIT ?",
@@ -51,7 +52,7 @@ def resolve_in_store(store: Store, target: str) -> str:
         if len(alias_candidates(store, target)) > 1:
             raise RequestError("target: alias association is ambiguous; repair the operator mapping")
         return target
-    return _mapped_alias(store, target)
+    return mapped_alias(store, target)
 
 
 def resolve_target(policy: Policy, params: object, deadline: float) -> str:

@@ -4,7 +4,8 @@
 Candidates come from the interface, alias and address records reconciliation uses.
 Only a saved reconciliation establishes identity: nothing here links, stores or
 remembers an answer. An address, hostname or unstable MAC can suggest a device but
-never identifies one.
+never identifies one. Private addresses repeat, so an address counts only when it was
+recorded in the observation's own scope; other records are shown as context.
 """
 from __future__ import annotations
 
@@ -16,28 +17,35 @@ from .batches import reconciliation_scopes
 from .errors import RequestError
 from .facts import freshness, selected_facts
 from .identity import mac_address
-from .ssh_identity import resolve_in_store
+from .ssh_identity import mapped_alias
 from .storage import Store, encode
 
 MAX_INSPECTIONS = 5
+MAX_ADDRESS_CONTEXT = 5
+# One profile's named network or inspected alias; anything looser cannot prove the same network.
+SAME_SCOPE = "b.policy_context=? AND b.scope_kind=? AND b.scope_name=? AND b.scope_value=?"
 ASSESSMENTS = ("meets_identity_rule", "corroborated", "weak", "contradicted")
 STATUS = {
     "established": "A saved reconciliation identified this observation; established names the device.",
     "supported_candidate": "One device fits the stored evidence best. This is an inference: nothing is linked.",
     "no_safe_match": "Stored evidence suggests devices but cannot safely single one out. Nothing is linked.",
-    "no_candidate": "No stored device matches. That does not prove this is a new device."}
+    "no_candidate": "No stored device matches on evidence that counts here. "
+                    "That does not prove this is a new device."}
 SUPPORT = {
     "universal_mac": "The observed universal MAC is recorded on this device.",
+    "local_host": "The same local collection reports another interface that is recorded on this device.",
     "unstable_mac": "The observed MAC is recorded on this device, but it is private/randomized or otherwise "
                     "not a stable identity.",
     "ssh_alias": "The inspected SSH alias is associated with this device.",
-    "address": "The observed address is recorded on this device. Addresses are reused, so this never identifies it.",
+    "address": "The observed address is recorded on this device in the same network or inspection scope. "
+               "Addresses are reused, so this never identifies it.",
     "hostname": "The same inspection reported this device's recorded hostname. Hostnames are not unique."}
 CONTRADICTION = {
     "universal_mac": "The observed universal MAC is recorded on another device.",
     "unstable_mac": "The observed MAC is recorded on another device.",
+    "local_host": "The same local collection reports an interface that is recorded on another device.",
     "ssh_alias": "The inspected SSH alias is associated with another device.",
-    "address": "The observed address is also recorded on another device."}
+    "address": "The observed address is also recorded on another device in the same scope."}
 
 
 @dataclass(frozen=True)
@@ -47,9 +55,11 @@ class Signals:
     stable: bool
     repeated_in_batch: bool
     interfaces: list
+    local_host: list
     aliases: list
     assignments: list
     hostname: str | None
+    hostname_observation: str | None
     hostname_devices: list
 
     @property
@@ -75,18 +85,80 @@ def _signals(store: Store, item: dict, now: datetime) -> Signals:
         (batch["id"], encode(anchor))).fetchone()[0] if mac else 0
     interfaces = _rows(store, "SELECT id,device_id FROM interfaces WHERE mac_address=? ORDER BY device_id,id",
                        (mac,)) if mac else []
+    new_local = item["evidence_kind"] == "local_interface" and stable and names <= 1 and not interfaces
     ssh = batch["collector"] == "ssh"
     # Same association rule as ssh_identity, in the observation's own origin context.
     aliases = _rows(store, "SELECT a.device_id,a.observation_id FROM aliases a JOIN observations o "
                     "ON o.id=a.observation_id WHERE a.policy_context=? AND a.alias=? AND (o.confidence='user_supplied' "
                     "OR (o.confidence='observed' AND o.qualified=1)) ORDER BY a.device_id",
                     (batch["policy_context"], batch["scope_value"])) if ssh else []
-    assignments = [{**dict(row), "timing": _timing(row, observed)} for row in _rows(
-        store, "SELECT a.id,a.observation_id,a.first_seen,a.last_seen,a.ended_at,i.device_id,i.mac_address "
-        "FROM addresses a JOIN interfaces i ON i.id=a.interface_id WHERE a.address=? ORDER BY i.device_id,a.id",
-        (item["address"],))] if item["address"] else []
-    hostname, hostname_devices = _hostname(store, batch["id"], now) if ssh else (None, [])
-    return Signals(mac, stable, names > 1, interfaces, aliases, assignments, hostname, hostname_devices)
+    assignments = [{**row, "timing": _timing(row, observed)} for row in _assignments(store, item)]
+    return Signals(mac, stable, names > 1, interfaces, _local_host(store, batch["id"]) if new_local else [],
+                   aliases, assignments, *(_hostname(store, batch["id"], now) if ssh else (None, None, [])))
+
+
+def _scope(batch: dict) -> tuple[str, str, str, str]:
+    return batch["policy_context"], batch["scope_kind"], batch["scope_name"], batch["scope_value"]
+
+
+def _assignments(store: Store, item: dict) -> list[dict]:
+    """Assignments of the observed address recorded in the observation's own scope.
+
+    One assignment row can collect evidence from several networks, so its times and
+    evidence are taken from this scope's attached copies, not from the shared row.
+    """
+    if not item["address"]:
+        return []
+    return [dict(row) for row in _rows(
+        store, "SELECT * FROM (SELECT a.id,a.interface_id,a.ended_at,i.device_id,i.mac_address,"
+        "o.id AS observation_id,MIN(o.observed_at) OVER own AS first_seen,MAX(o.observed_at) OVER own AS last_seen,"
+        "ROW_NUMBER() OVER (PARTITION BY a.id ORDER BY o.observed_at DESC,o.rowid DESC) AS seq "
+        "FROM addresses a JOIN interfaces i ON i.id=a.interface_id "
+        "JOIN observations o ON o.subject_kind='address' AND o.entity_id=a.id JOIN batches b ON b.id=o.batch_id "
+        "WHERE a.address=? AND " + SAME_SCOPE + " WINDOW own AS (PARTITION BY a.id)) "
+        "WHERE seq=1 ORDER BY device_id,id", (item["address"], *_scope(item["batch"])))]
+
+
+def _address_context(store: Store, item: dict) -> dict:
+    """Sample the records of this address that cannot be placed in the observation's scope.
+
+    They never count, so a sample with an exact omitted count hides no candidate or conflict.
+    """
+    rows, total = [], 0
+    if item["address"]:
+        source = (" FROM addresses a JOIN interfaces i ON i.id=a.interface_id WHERE a.address=? AND NOT EXISTS ("
+                  "SELECT 1 FROM observations o JOIN batches b ON b.id=o.batch_id "
+                  "WHERE o.subject_kind='address' AND o.entity_id=a.id AND " + SAME_SCOPE + ")")
+        bindings = (item["address"], *_scope(item["batch"]))
+        total = store.connection.execute("SELECT COUNT(*)" + source, bindings).fetchone()[0]
+        rows = store.connection.execute(
+            "SELECT i.device_id,a.id AS assignment_id,a.first_seen,a.last_seen,a.ended_at,a.observation_id" + source +
+            " ORDER BY a.ended_at IS NOT NULL,a.last_seen DESC,a.id LIMIT ?",
+            (*bindings, min(MAX_ADDRESS_CONTEXT, store.policy.limits.result_count))).fetchall()
+    assignments = []
+    for row in rows:
+        evidence = _evidence(store, row["observation_id"])
+        assignments.append({
+            **{key: row[key] for key in ("device_id", "assignment_id", "first_seen", "last_seen", "ended_at")},
+            "origin": "other_scope" if evidence and evidence["batch_id"] else "not_recorded", "evidence": evidence})
+    return {"meaning": "Other records of the observed address, from another profile, network or inspection "
+                       "(other_scope) or without a recorded network (not_recorded). They may describe a different "
+                       "network, so they neither support nor contradict any device here.",
+            "assignments": assignments, "omitted_count": total - len(rows)}
+
+
+def _local_host(store: Store, batch: str) -> list:
+    """Devices this batch's own interfaces already identify, by the rule in reconcile._local_identity.
+
+    One device means reconciliation adds the batch's new local interfaces to it.
+    """
+    return _rows(store, "SELECT i.device_id,MIN(i.id) AS id,i.mac_address FROM interfaces i WHERE i.stable_mac=1 "
+                 "AND i.mac_address IN (SELECT json_extract(o.subject_anchor,'$.value') FROM observations o "
+                 "WHERE o.batch_id=? AND o.entity_id IS NULL AND json_extract(o.subject_anchor,'$.kind')='mac' "
+                 "GROUP BY o.subject_anchor HAVING MAX(o.evidence_kind='local_interface')=1 AND COUNT(DISTINCT "
+                 "CASE WHEN o.subject_kind='interface' AND o.field='name' THEN o.value_json END)<=1) "
+                 "AND NOT EXISTS (SELECT 1 FROM interfaces c WHERE c.mac_address=i.mac_address AND c.id<>i.id) "
+                 "GROUP BY i.device_id ORDER BY i.device_id", (batch,))
 
 
 def _timing(row, observed: str) -> str:
@@ -107,12 +179,12 @@ def _selected(store: Store, device: str, field: str, now: datetime) -> dict:
     return {"value": None, "evidence": []} if inferred else fact
 
 
-def _hostname(store: Store, batch: str, now: datetime) -> tuple[str | None, list]:
+def _hostname(store: Store, batch: str, now: datetime) -> tuple[str | None, str | None, list]:
     """One inspection describes one host; use its hostname only when it is unambiguous."""
-    reported = _rows(store, "SELECT DISTINCT value_json FROM observations WHERE batch_id=? AND entity_id IS NULL "
-                     "AND subject_kind='device' AND field='hostname'", (batch,))
+    reported = _rows(store, "SELECT value_json,MIN(id) AS id FROM observations WHERE batch_id=? AND entity_id IS NULL "
+                     "AND subject_kind='device' AND field='hostname' GROUP BY value_json", (batch,))
     if len(reported) != 1:
-        return None, []
+        return None, None, []
     devices = []
     for row in _rows(store, "SELECT DISTINCT entity_id FROM observations WHERE subject_kind='device' "
                      "AND field='hostname' AND value_json=? AND entity_id IS NOT NULL ORDER BY entity_id",
@@ -120,7 +192,7 @@ def _hostname(store: Store, batch: str, now: datetime) -> tuple[str | None, list
         fact = _selected(store, row["entity_id"], "hostname", now)
         if fact["value"] is not None and encode(fact["value"]) == reported[0]["value_json"]:
             devices.append({"device_id": row["entity_id"], "observation_id": fact["evidence"][0]["id"]})
-    return json.loads(reported[0]["value_json"]), devices
+    return json.loads(reported[0]["value_json"]), reported[0]["id"], devices
 
 
 def _evidence(store: Store, observation: str | None) -> dict | None:
@@ -132,7 +204,8 @@ def _evidence(store: Store, observation: str | None) -> dict | None:
     return {**dict(row), "qualified": bool(row["qualified"])} if row else None
 
 
-def _mac_evidence(store: Store, interface: str, anchor: str, mac: str) -> dict | None:
+def _mac_evidence(store: Store, interface: str, mac: str) -> dict | None:
+    anchor = encode({"kind": "mac", "value": mac, "policy_context": None})
     row = store.connection.execute(
         "SELECT o.id FROM observations o WHERE (o.subject_kind='interface' AND o.entity_id=? AND (o.subject_anchor=? "
         "OR (o.field='mac_address' AND o.value_json=?))) OR (o.subject_kind='address' AND o.subject_anchor=? "
@@ -141,15 +214,17 @@ def _mac_evidence(store: Store, interface: str, anchor: str, mac: str) -> dict |
     return _evidence(store, row["id"] if row else None)
 
 
-def _supports(store: Store, item: dict, signals: Signals) -> dict[str, list]:
+def _supports(store: Store, signals: Signals) -> dict[str, list]:
     """Group matching records by device. A former address holder is listed without support."""
     found = {}
     def add(device, kind, evidence, **detail):
         found.setdefault(device, []).append(
             {"signal": kind, "meaning": SUPPORT[kind], **detail, "evidence": evidence})
     for row in signals.interfaces:
-        add(row["device_id"], signals.mac_kind, interface_id=row["id"], evidence=_mac_evidence(
-            store, row["id"], encode(item["subject_anchor"]), signals.mac))
+        add(row["device_id"], signals.mac_kind, _mac_evidence(store, row["id"], signals.mac), interface_id=row["id"])
+    for row in signals.local_host:
+        add(row["device_id"], "local_host", _mac_evidence(store, row["id"], row["mac_address"]),
+            interface_id=row["id"])
     for row in signals.aliases:
         add(row["device_id"], "ssh_alias", _evidence(store, row["observation_id"]))
     for row in signals.assignments:
@@ -159,48 +234,64 @@ def _supports(store: Store, item: dict, signals: Signals) -> dict[str, list]:
                 **{key: row[key] for key in ("timing", "first_seen", "last_seen", "ended_at")})
     for row in signals.hostname_devices:
         add(row["device_id"], "hostname", _evidence(store, row["observation_id"]))
-    if len(found) > store.policy.limits.result_count:
-        raise ValueError("identity candidates exceed configured detail bound")
     return found
 
 
-def _holders(signals: Signals) -> dict[str, set]:
-    """Devices holding each identifier; an assignment ended before the observation holds nothing."""
-    return {signals.mac_kind: {row["device_id"] for row in signals.interfaces},
-            "ssh_alias": {row["device_id"] for row in signals.aliases},
-            "address": {row["device_id"] for row in signals.assignments
-                        if row["timing"] != "ended_before_observation"}}
+def _cite(device: str, *records: dict | None) -> list[dict]:
+    """Name the device each stored record belongs to; a record that does not exist is never made up."""
+    unique = {record["evidence_id"]: {"device_id": device, **record} for record in records if record}
+    return list(unique.values())
 
 
-def _contradictions(store: Store, signals: Signals, device: str, current: dict) -> list[dict]:
-    holders = _holders(signals)
-    result = [{"reason": kind + "_on_other_device", "meaning": CONTRADICTION[kind],
-               "device_ids": sorted(devices - {device})}
-              for kind, devices in holders.items() if devices - {device}]
+def _elsewhere(supports: dict[str, list], device: str) -> list[dict]:
+    """Identifiers other devices hold, with the evidence that places them there."""
+    result = []
+    for kind, meaning in CONTRADICTION.items():
+        held = {other: [entry["evidence"] for entry in entries if entry["signal"] == kind]
+                for other, entries in sorted(supports.items()) if other != device}
+        others = [other for other, records in held.items() if records]
+        if others:
+            result.append({"reason": kind + "_on_other_device", "meaning": meaning, "device_ids": others,
+                           "evidence": [record for other in others for record in _cite(other, *held[other])]})
+    return result
+
+
+def _contradictions(store: Store, signals: Signals, device: str, supports: dict[str, list], current: dict,
+                    now: datetime) -> list[dict]:
+    result = _elsewhere(supports, device)
     own = [row for row in signals.assignments if row["device_id"] == device]
-    if own and device not in holders["address"]:
+    active = [row for row in own if row["timing"] != "ended_before_observation"]
+    if not active:
         result += [{"reason": "address_ended_before_observation",
                     "meaning": "This device's assignment of the address had ended before the observation.",
                     "assignment_id": row["id"], "ended_at": row["ended_at"],
-                    "evidence": _evidence(store, row["observation_id"])} for row in own]
-    recorded = sorted({row["mac_address"] for row in own if row["mac_address"]
-                       and row["timing"] != "ended_before_observation"} - {signals.mac})
-    if signals.mac and not signals.interfaces and recorded:
-        result.append({"reason": "different_mac", "recorded_mac_addresses": recorded,
+                    "evidence": _cite(device, _evidence(store, row["observation_id"]))} for row in own]
+    other_mac = [row for row in active if row["mac_address"] and row["mac_address"] != signals.mac]
+    if signals.mac and not signals.interfaces and other_mac:
+        records = [record for row in other_mac for record in (
+            _evidence(store, row["observation_id"]), _mac_evidence(store, row["interface_id"], row["mac_address"]))]
+        result.append({"reason": "different_mac",
+                       "recorded_mac_addresses": sorted({row["mac_address"] for row in other_mac}),
                        "meaning": "This device's interface at the address has a different MAC. A private MAC can "
-                                  "change, so this counts against the match without ruling it out."})
+                                  "change, so this counts against the match without ruling it out.",
+                       "evidence": _cite(device, *records)})
     if signals.hostname and current["hostname"] and current["hostname"] != signals.hostname:
+        recorded = _selected(store, device, "hostname", now)["evidence"]
         result.append({"reason": "different_hostname", "reported_hostname": signals.hostname,
-                       "meaning": "The same inspection reported a hostname other than this device's recorded one."})
+                       "reported_evidence_id": signals.hostname_observation,
+                       "meaning": "The same inspection reported a hostname other than this device's recorded one.",
+                       "evidence": _cite(device, *(_evidence(store, entry["id"]) for entry in recorded))})
     if current["status"] == "retired":
-        result.append({"reason": "device_retired", "meaning": "An operator retired this device."})
+        # Retirement is an operator flag on the device, not evidence about this observation.
+        result.append({"reason": "device_retired", "meaning": "An operator retired this device.", "evidence": []})
     return result
 
 
 def _rule(item: dict, signals: Signals) -> tuple[bool, str | None]:
     """Whether reconciliation's rules can identify this subject, and which stored device they name.
 
-    LAN evidence needs one unshared universal MAC. SSH evidence belongs to the
+    LAN evidence needs one unshared universal MAC. A new interface of the local host
+    joins the one device its batch already identifies. SSH evidence belongs to the
     alias owner, and a MAC recorded elsewhere blocks it. (True, None) means the
     rules would record a new device.
     """
@@ -211,6 +302,8 @@ def _rule(item: dict, signals: Signals) -> tuple[bool, str | None]:
     owners = signals.aliases if ssh else signals.interfaces
     if len(owners) > 1:
         return False, None
+    if not owners and len(signals.local_host) == 1:
+        owners = signals.local_host
     device = owners[0]["device_id"] if owners else None
     if ssh and signals.interfaces and signals.interfaces[0]["device_id"] != device:
         return False, None
@@ -240,14 +333,16 @@ def _current_holders(signals: Signals) -> set[str]:
     return {row["device_id"] for row in signals.assignments if row["ended_at"] is None}
 
 
-def _candidates(store: Store, item: dict, signals: Signals, named: str | None, now: datetime) -> list[dict]:
-    result = []
-    for device, supports in _supports(store, item, signals).items():
+def _candidates(store: Store, signals: Signals, named: str | None, now: datetime) -> list[dict]:
+    result, supports = [], _supports(store, signals)
+    if len(supports) > store.policy.limits.result_count:
+        raise ValueError("identity candidates exceed configured detail bound")
+    for device, own in supports.items():
         current = _current(store, signals, device, now)
-        contradictions = _contradictions(store, signals, device, current)
+        contradictions = _contradictions(store, signals, device, supports, current, now)
         result.append({"device_id": device, "established": False,
-                       "assessment": _assessment(supports, contradictions, device == named),
-                       "supports": supports, "contradictions": contradictions, "current": current})
+                       "assessment": _assessment(own, contradictions, device == named),
+                       "supports": own, "contradictions": contradictions, "current": current})
     return sorted(result, key=lambda entry: (ASSESSMENTS.index(entry["assessment"]), entry["device_id"]))
 
 
@@ -295,12 +390,17 @@ def _reconcile_action(store: Store, item: dict, usable: bool, named: str | None)
                 "using the local CLI update command." if batch["collector"] == "ssh" and not named else "")}]
 
 
-def _inspectable(store: Store, device: str) -> bool:
+def _inspection_target(store: Store, device: str) -> str | None:
+    """Name a target that inspection resolves to this device, or none.
+
+    Inspection reads a target as an alias first. A device ID that is also an
+    authorized alias would reach that alias's host, so use the device's own alias.
+    """
     try:
-        resolve_in_store(store, device)
+        alias = mapped_alias(store, device)
     except RequestError:
-        return False
-    return True
+        return None
+    return alias if device in store.policy.authorized_aliases else device
 
 
 def _optional_actions(store: Store, item: dict, signals: Signals, candidates: list) -> list[dict]:
@@ -309,13 +409,14 @@ def _optional_actions(store: Store, item: dict, signals: Signals, candidates: li
     if len(_current_holders(signals)) > 1:
         result.append({"action": "review_address_assignments", "effect": "read_only", "tool": "network_query",
                        "parameters": {"address": item["address"]}, "why":
-                       "Several devices currently hold this address. If you know one no longer uses it, end that "
-                       "assignment with the local CLI end-address command."})
-    inspectable = [entry["device_id"] for entry in candidates if _inspectable(store, entry["device_id"])]
-    result += [{"action": "inspect_candidate", "effect": "collects", "tool": "network_inspect",
-                "parameters": {"target": device}, "why":
+                       "Several of these candidates currently hold this address in the observation's own scope. If you "
+                       "know one no longer uses it, end its assignment_id with the local CLI end-address command. The "
+                       "query also lists devices from other networks; leave those alone."})
+    targets = [(entry["device_id"], _inspection_target(store, entry["device_id"])) for entry in candidates]
+    result += [{"action": "inspect_candidate", "effect": "collects", "tool": "network_inspect", "device_id": device,
+                "parameters": {"target": target}, "why":
                 "Reports the addresses and MACs this device has now. It does not show who sent the older observation."}
-               for device in inspectable[:MAX_INSPECTIONS]]
+               for device, target in [pair for pair in targets if pair[1]][:MAX_INSPECTIONS]]
     if (batch["local_policy_context"] and batch["collector"] == "ping" and signals.mac is None
             and any(network.passive and (network.name, network.cidr) == (batch["scope_name"], batch["scope_value"])
                     for network in store.policy.networks)):
@@ -333,8 +434,8 @@ def _next_actions(store: Store, item: dict, signals: Signals, candidates: list, 
     options = _optional_actions(store, item, signals, candidates)
     leave = [{"action": "leave_unresolved", "effect": "none", "why":
               "A supported outcome. The observation stays stored with its provenance and is not linked to any device."}]
-    if apply and candidates and not named and item["batch"]["collector"] == "ssh":
-        # An unassociated alias would duplicate a host the operator may already have.
+    if apply and candidates and not named and (item["batch"]["collector"] == "ssh" or signals.local_host):
+        # An unassociated alias or a split local host would duplicate a device the operator may already have.
         return leave + apply + options
     return apply + (options + leave if apply or status == "supported_candidate" else leave + options)
 
@@ -361,16 +462,17 @@ def identify(store: Store, item: dict, now: datetime) -> dict:
     established = _established(item)
     if established:
         device = established["device_id"]
-        current = _current(store, signals, device, now)
+        current, supports = _current(store, signals, device, now), _supports(store, signals)
         return {"status": "established", "meaning": STATUS["established"], "established": {
                     **established, "current": current,
-                    "contradictions": _contradictions(store, signals, device, current)},
-                "candidates": [], "missing": [], "next_actions": [
+                    "contradictions": _contradictions(store, signals, device, supports, current, now)},
+                "candidates": [], "address_context": _address_context(store, item),
+                "missing": [], "next_actions": [
                     {"action": "read_device", "effect": "read_only", "tool": "network_query",
                      "parameters": {"device_id": device}, "why": "Shows the device's present inventory record."}]}
     usable, named = _rule(item, signals)
-    candidates = _candidates(store, item, signals, named, now)
+    candidates = _candidates(store, signals, named, now)
     status = _status(candidates)
     return {"status": status, "meaning": STATUS[status], "established": None, "candidates": candidates,
-            "missing": _missing(item, signals, usable),
+            "address_context": _address_context(store, item), "missing": _missing(item, signals, usable),
             "next_actions": _next_actions(store, item, signals, candidates, status)}
