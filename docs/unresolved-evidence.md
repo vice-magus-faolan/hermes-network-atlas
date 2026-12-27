@@ -303,20 +303,31 @@ assignment belongs to one network only. Leaving the conflict in place is safe.
 `read_device` is the only action for an established observation. All three device
 lookups are left out when a device they would return already has more aliases,
 interfaces or addresses on one interface than `limits.result_count`, because the device
-query would refuse. An established answer can then have no `next_actions`; read that
-device with `view=history` instead. A suggested lookup can still refuse for another
-limit, such as `limits.output_bytes`, or because records were added since.
+query would refuse. An established answer can then have no `next_actions`. You can still
+page that device's past observations with `view=history`, but they do not replace its
+current record or its `access` list: do not read current addresses or authorized aliases
+from them. A suggested lookup can still refuse for another limit, such as
+`limits.output_bytes`, or because records were added since.
 
 The answer never suggests a collection. `network_discover` takes only a network name,
-and a name can be given another CIDR after you read the answer. If the observation has
-no MAC, evidence with a universal MAC from the same network could help. Before you
-decide to collect it:
+and a name can be given another CIDR after you read the answer. The steps below are only
+for a network observation without a MAC: `batch.scope_kind` is `network` and
+`subject_anchor.kind` is `unresolved`. They do not apply to a private/randomized MAC, or
+to SSH evidence such as a hostname, which is tied to its alias.
 
-1. Read `configured_scopes` in `view=status` and find the observation's
+Evidence with a universal MAC could add address support, but only from the same network
+and the profile that collected the observation. Before you decide to collect it:
+
+1. Check `batch.local_policy_context`. If it is `false`, another profile collected the
+   observation. Evidence collected under your current profile cannot add address support,
+   even with the same network name and CIDR, and seeing the observation in a shared store
+   gives you no authority to collect for that profile. Leave it unresolved, or have the
+   originating profile's operator follow these steps there.
+2. Read `configured_scopes` in `view=status` and find the observation's
    `batch.scope_name`.
-2. Compare its `cidr` with the observation's `batch.scope_value`. If they differ, or the
+3. Compare its `cidr` with the observation's `batch.scope_value`. If they differ, or the
    name now means another place, do not collect for this question.
-3. Request the collection separately. The result is new evidence and never links this
+4. Request the collection separately. The result is new evidence and never links this
    observation.
 
 Shortened synthetic answers. A pending ping reply with a universal MAC that is
