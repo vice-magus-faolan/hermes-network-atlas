@@ -15,6 +15,7 @@ import time
 from .config import Policy
 from .errors import RequestError
 from .facts import ORIGINAL_EVIDENCE_COLUMNS, checked_evidence
+from .identification import identify
 from .storage import Store, response_json, timestamp
 from .uncertainty import Subjects, original_rows, summarize, validate_application
 from .topology import TopologySnapshot, route_answer
@@ -204,6 +205,9 @@ def _page(store: Store, params: dict, now: datetime) -> dict:
         store.require("batches", params["batch_id"])
         clauses.append("o.batch_id=?")
         bindings.append(params["batch_id"])
+    if "evidence_id" in params:
+        clauses.append("o.id=?")
+        bindings.append(params["evidence_id"])
     if "address" in params:
         clauses.append("o.subject_kind='address' AND json_extract(o.value_json,'$.address')=?")
         bindings.append(params["address"])
@@ -221,6 +225,17 @@ def _page(store: Store, params: dict, now: datetime) -> dict:
             "total_count": total, "omitted_count": total - min(len(rows), params["limit"]),
             "discovery_performed": False,
             "reachability": "historical evidence only; current reachability not established"}
+
+
+def _identification(store: Store, params: dict, now: datetime) -> dict:
+    """The ordinary evidence item, unchanged, beside an inference about whose it could be."""
+    page = _page(store, params, now)
+    if not page["evidence"]:
+        raise RequestError("evidence_id: select the id of an original observation listed by this view")
+    item = page["evidence"][0]
+    if item["subject_kind"] in {"route", "neighbor"}:
+        raise RequestError("evidence_id: SSH route/neighbor evidence identifies no device; use view=topology")
+    return {**page, "identification": identify(store, item, now)}
 
 
 def _current_identity(store: Store, row, batch, application, applications: dict) -> tuple[str, dict | None]:
@@ -298,6 +313,8 @@ def query_evidence(policy: Policy, params: dict, now: datetime) -> dict:
     if not policy.database.exists():
         if "batch_id" in params:
             raise RequestError("batch_id: select an existing atlas entity")
+        if "evidence_id" in params:
+            raise RequestError("evidence_id: select the id of an original observation listed by this view")
         result = {"view": "unresolved", "evidence": [], "limit": params["limit"], "offset": params["offset"],
                   "total_count": 0, "omitted_count": 0,
                   "has_more": False, "discovery_performed": False,
@@ -305,7 +322,8 @@ def query_evidence(policy: Policy, params: dict, now: datetime) -> dict:
         response_json(result, policy.limits.output_bytes)
         return result
     with Store(policy, deadline=deadline) as store, store.snapshot():
-        result = _summary(store, params, now) if params.get("summary") else _page(store, params, now)
+        read = _identification if "evidence_id" in params else _summary if params.get("summary") else _page
+        result = read(store, params, now)
         response_json(result, policy.limits.output_bytes)
         store.check_deadline()
         return result

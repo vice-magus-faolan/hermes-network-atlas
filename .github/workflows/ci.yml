@@ -74,7 +74,7 @@ jobs:
             done
             chmod 644 "$baseline"/*.py
             docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,src=$baseline,dst=/baseline,readonly" "$image" ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' /baseline
-            docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges "$image" ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' __init__.py config.py commands.py tools.py conversion.py endpoints.py endpoint_continuation.py host_schedule.py batches.py storage.py topology.py query.py reconcile.py
+            docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges "$image" ruff check --exit-zero --select C901 --config 'lint.mccabe.max-complexity = 10' __init__.py config.py commands.py tools.py conversion.py endpoints.py endpoint_continuation.py host_schedule.py batches.py storage.py topology.py query.py reconcile.py identification.py
           fi
           docker run --rm --name "$name" --label "atlas.test-run=$name" --network none --cap-drop ALL --security-opt no-new-privileges "$image"
   # Branch protection requires this exact context. It always runs and passes
