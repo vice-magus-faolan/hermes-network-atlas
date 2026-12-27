@@ -732,6 +732,12 @@ class IdentificationTests(AtlasFixture):
         answer = self.explain(linked, policy=small)
         self.assertEqual((answer["status"], answer["established"]["device_id"], answer["next_actions"]),
                          ("established", first, []))
+        # History still answers, but with past observations only: no current record and no access list.
+        history = self.read({"view": "history", "device_id": first}, policy=small)
+        self.assertTrue(history["observations"])
+        self.assertNotIn("devices", history)
+        self.assertFalse(any({"access", "authorized_for_atlas_ssh_inspection"} & set(row)
+                             for row in history["observations"]))
 
         def addresses(number):
             self.ping(6, MAC_C, f"192.0.2.{100 + number}", apply=True)
@@ -774,6 +780,52 @@ class IdentificationTests(AtlasFixture):
         self.assertNotIn("reconcile_batch", self.actions(self.explain(pending, policy=replaced)))
         refused = json.loads(tools.Handlers(lambda: replaced).reconcile(apply["parameters"]))
         self.assertIn("stored scope no longer matches", refused["error"])
+
+    def no_mac_advice(self, answer):
+        return next(entry["meaning"] for entry in answer["missing"] if entry["need"] == "universal_mac")
+
+    def test_only_the_originating_profile_can_add_address_support(self):
+        second = self.second_profile()
+        reply = self.ping(1, None, IP_A, policy=second)
+        # The reader's own network has the same name and CIDR, so the CIDR check alone would pass.
+        scope, = self.read({"view": "status"})["configured_scopes"]
+        batch = self.read({"evidence_id": self.original(reply)})["evidence"][0]["batch"]
+        self.assertEqual((scope["name"], scope["cidr"], batch["local_policy_context"]),
+                         (batch["scope_name"], batch["scope_value"], False))
+        advice = self.no_mac_advice(self.explain(reply))
+        for text in ("batch.local_policy_context", "current profile", "authority", "configured_scopes"):
+            self.assertIn(text, advice)
+        self.assertNotIn(str(second.home), advice)
+        self.assertNotIn("local_policy_context", self.no_mac_advice(self.explain(reply, policy=second)))
+
+        # That is what happens: the reader's evidence stays context, the originating profile's counts.
+        self.ping(2, MAC_A, IP_A, apply=True)
+        for policy in (self.policy, second):
+            answer = self.explain(reply, policy=policy)
+            self.assertEqual((answer["status"], answer["candidates"]), ("no_candidate", []))
+            self.assertEqual([entry["origin"] for entry in answer["address_context"]["records"]], ["other_scope"])
+        self.ping(3, MAC_B, IP_A, apply=True, policy=second)
+        for policy in (self.policy, second):
+            answer = self.explain(reply, policy=policy)
+            self.assertEqual((answer["status"], self.judged(answer), self.actions(answer)),
+                             ("no_safe_match", {self.owner(MAC_B): ("weak", ["address"], [])}, ["leave_unresolved"]))
+
+    def test_network_advice_is_only_for_network_observations_without_a_mac(self):
+        at, inspected = storage.timestamp(day(1)), self.ssh(1, hostname="router")
+        unnamed = batches.Observation("interface", batches.Anchor("unresolved", "ssh_interface_0"), "name", "tun0", at)
+        tunnel = batches.store_batch(self.store, "ssh", ALIAS, at, at, "complete", (batches.Probe(
+            "ssh_inventory", "success", at, at, "exact_target", ALIAS, "ssh_response", observations=(unnamed,)),))
+        # An SSH hostname is anchored by its alias; an SSH interface without a MAC has no network to compare.
+        for batch, field, anchor, needs in (
+                (inspected, "hostname", "alias", ["reconciliation"]), (tunnel, "name", "unresolved", ["universal_mac"]),
+                (self.ping(1, PRIVATE_MAC, IP_A), "assignment", "mac", ["universal_mac"])):
+            with self.subTest(field=field, anchor=anchor):
+                item = self.read({"evidence_id": self.original(batch, field)})["evidence"][0]
+                answer = self.explain(batch, field)
+                self.assertEqual((item["subject_anchor"]["kind"], self.needs(answer)), (anchor, needs))
+                for text in ("configured_scopes", "CIDR", "local_policy_context"):
+                    self.assertNotIn(text, json.dumps(answer["missing"]))
+        self.assertIn("configured_scopes", self.no_mac_advice(self.explain(self.ping(1, None, IP_A))))
 
     def test_shared_profile_reads_the_explanation_without_gaining_authority(self):
         self.ping(0, MAC_A, IP_A, apply=True)

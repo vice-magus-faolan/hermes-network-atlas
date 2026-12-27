@@ -727,11 +727,20 @@ hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","eviden
    - `leave_unresolved`: do nothing. That is a normal result for an address without a
      MAC or a phone using a private MAC.
 
-   A lookup that stored records already make too large is not suggested. No answer
-   suggests a collection: `discover` takes only a network name, which may have a
-   different CIDR by then. If more evidence would help, first check that the name's
-   `cidr` in `configured_scopes` (`view=status`) equals the observation's
-   `batch.scope_value`.
+   A lookup that stored records already make too large is not suggested. `view=history`
+   still shows that device's past observations, but does not replace its current record
+   or its access list.
+
+   No answer suggests a collection: `discover` takes only a network name, which may have
+   a different CIDR by then. For a network observation without a MAC
+   (`subject_anchor.kind` is `unresolved`, not an SSH hostname or a private MAC),
+   evidence with a universal MAC could add address support. Before collecting any:
+   - Check that `batch.local_policy_context` is `true`. If it is `false`, evidence
+     collected under your current profile cannot add that support, even with the same
+     network name and CIDR. Seeing a shared observation grants no authority. Leave it
+     unresolved, or ask the operator of the profile that collected it.
+   - Check that the name's `cidr` in `configured_scopes` (`view=status`) equals the
+     observation's `batch.scope_value` and that the name still means the same place.
 
 An address-only reply stays unlinked for good. An SSH inspection result can still
 resolve later, through its alias in the profile that inspected it. A profile sharing
