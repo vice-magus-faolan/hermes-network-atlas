@@ -311,9 +311,15 @@ from them. A suggested lookup can still refuse for another limit, such as
 
 The answer never suggests a collection. `network_discover` takes only a network name,
 and a name can be given another CIDR after you read the answer. The steps below are only
-for a network observation without a MAC: `batch.scope_kind` is `network` and
-`subject_anchor.kind` is `unresolved`. They do not apply to a private/randomized MAC, or
-to SSH evidence such as a hostname, which is tied to its alias.
+for an unresolved network observation that has an address but no MAC: `batch.scope_kind`
+is `network`, `subject_anchor.kind` is `unresolved` and the item's own `address` is not
+null. They do not apply to a private/randomized MAC, or to SSH evidence such as a
+hostname, which is tied to its alias.
+
+They also do not apply to the name or state of a local interface without a MAC, such as a
+tunnel. Those are separate observations whose `address` is null, even when another row of
+the same batch has the interface's address. Later evidence at that address can support
+only the address row. Leave the name and state unresolved.
 
 Evidence with a universal MAC could add address support, but only from the same network
 and the profile that collected the observation. Before you decide to collect it:
@@ -329,6 +335,9 @@ and the profile that collected the observation. Before you decide to collect it:
    name now means another place, do not collect for this question.
 4. Request the collection separately. The result is new evidence and never links this
    observation.
+5. Reconcile the new batch before you ask again. Until then it adds no address support.
+   Reconciling is a separate decision: it applies the whole batch and changes the
+   inventory.
 
 Shortened synthetic answers. A pending ping reply with a universal MAC that is
 already recorded on one device:
