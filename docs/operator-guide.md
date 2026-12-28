@@ -838,6 +838,10 @@ Limits:
 - Assertions are never withdrawn. A virtual machine that moved keeps its old
   `hosted_on` link, shown as `several_hosts_recorded`; query that device to see all its
   hosts.
+- `route_support_withdrawn` marks a link that collected routes once supported and no
+  longer do, whatever its `basis`. It compares the recorded endpoints, including
+  interfaces, across inspections. `currently_supported` on a cited route record covers
+  only that one inspection, so it can be `false` while a newer one supports the link.
 - `label_shared` compares current names and hostnames exactly, including case.
 - `limit` and `offset` page `connections` and `interfaces` together; continue while
   `has_more` is true. `summary` always covers the whole device. Pages are separate reads,

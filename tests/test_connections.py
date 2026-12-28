@@ -261,6 +261,98 @@ class ConnectionTests(AtlasFixture):
         self.assertEqual({entry["evidence_kind"]: entry.get("currently_supported") for entry in item["evidence"]},
                          {"configured_route": False, "none": None})
 
+    def route_ends(self, host, router):
+        return {side: next(item["interface_id"] for item in self.explore(device)["interfaces"]
+                           if item["fields"]["name"]["value"] == name)
+                for side, device, name in (("source_interface", host, "fixture0"),
+                                           ("target_interface", router, "gateway0"))}
+
+    def observe_link(self, relation, source, target, kind, **interfaces):
+        """No collector records this, but the store accepts qualified direct evidence of a link."""
+        with self.store.transaction():
+            core.append_fact(self.store, "relationship", relation, "relationship",
+                             {"target_device": target, "relationship_type": kind, **interfaces}, "synthetic",
+                             "observed", storage.timestamp(self.clock), qualified=True, evidence_kind="ssh_response")
+
+    def check_route_withdrawal(self, basis, record, doubts=()):
+        """Add evidence to a collected link, then renew, lose and regain its route support."""
+        foreign, router = self.known_peer()
+        _, applied = self.apply()
+        host, = applied["new"]
+        relation, = applied["relationships"]
+        record(relation, host, router, self.route_ends(host, router))
+        kept = self.only(router)
+        self.assertEqual((kept["relationship_id"], kept["basis"], kept["uncertainty"]),
+                         (relation, basis, [*doubts, "peer_label_shared"]))
+
+        # A newer inspection supports the same endpoints with its own link: nothing is withdrawn.
+        self.apply()
+        renewed = self.explore(router)["connections"]
+        self.assertEqual(len(renewed), 2)
+        for item in renewed:
+            self.assertNotIn("route_support_withdrawn", item["uncertainty"])
+
+        self.public_collect({})
+        result = self.explore(router)
+        item, = result["connections"]
+        self.assertEqual(item["uncertainty"], [*doubts, "route_support_withdrawn", "peer_label_shared"])
+        self.assertEqual({key: item[key] for key in ("relationship_id", "basis", "dependency", "direction")},
+                         {key: kept[key] for key in ("relationship_id", "basis", "dependency", "direction")})
+        self.assertEqual([entry["id"] for entry in item["evidence"]], [entry["id"] for entry in kept["evidence"]])
+        self.assertEqual((result["summary"]["connection_count"], result["summary"]["withdrawn_connection_count"]),
+                         (1, 0))
+        shared = replace(foreign, ssh_enabled=False, networks=())
+        self.assertEqual(self.explore(router, policy=shared), result)
+        self.assertNotIn(str(self.home), json.dumps(result))
+
+        self.apply()
+        for item in self.explore(router)["connections"]:
+            self.assertNotIn("route_support_withdrawn", item["uncertainty"])
+        return kept
+
+    def test_operator_assertion_does_not_hide_withdrawn_routes(self):
+        kept = self.check_route_withdrawal("operator_assertion", lambda relation, host, router, ends: self.link(
+            host, router, "routes_via", now=self.clock, **ends))
+        self.assertEqual([entry["confidence"] for entry in kept["evidence"]], ["user_supplied"])
+
+    def test_direct_observation_does_not_hide_withdrawn_routes(self):
+        kept = self.check_route_withdrawal("direct_observation", lambda relation, host, router, ends:
+                                           self.observe_link(relation, host, router, "routes_via", **ends))
+        self.assertEqual([entry["confidence"] for entry in kept["evidence"]], ["observed"])
+
+    def test_inference_shows_withdrawn_routes_only_without_newer_support(self):
+        kept = self.check_route_withdrawal("inference", lambda relation, host, router, ends: self.link(
+            host, router, "routes_via", operator=False, now=self.clock, **ends), ["inferred"])
+        self.assertEqual({entry["evidence_kind"] for entry in kept["evidence"]}, {"configured_route", "none"})
+
+    def test_assertion_before_collection_is_withdrawn_only_after_routes_existed(self):
+        _, router = self.known_peer()
+        payloads = self.payloads()
+        payloads["ip -j route"] = b"[]"
+        _, applied = self.apply(payloads)
+        host, = applied["new"]
+        self.link(host, router, "routes_via", now=self.clock, **self.route_ends(host, router))
+        # Without interfaces this is another link, which no route ever supported.
+        self.link(host, router, "routes_via", now=self.clock)
+
+        def flagged():
+            return {item["relationship_id"]: "route_support_withdrawn" in item["uncertainty"]
+                    for item in self.explore(router)["connections"]}
+        exact, vague = [item["relationship_id"] for item in sorted(
+            self.explore(router)["connections"], key=lambda item: item["interface"] is None)]
+        self.assertEqual(flagged(), {exact: False, vague: False})
+        self.public_collect({})
+        self.assertEqual(flagged(), {exact: False, vague: False})
+        _, applied = self.apply()
+        collected, = applied["relationships"]
+        self.assertEqual(flagged(), {exact: False, vague: False, collected: False})
+        # The collected link disappears; the older assertion of the same endpoints says why.
+        self.public_collect({})
+        self.assertEqual(flagged(), {exact: True, vague: False})
+        # Routes dated after this read are unknown yet, not lost.
+        self.clock -= timedelta(minutes=30)
+        self.assertEqual(flagged(), {exact: False, vague: False})
+
     def test_old_and_future_evidence_is_marked(self):
         peer = self.create("Peer")
         self.link(peer, self.device, "hosted_on", now=NOW)

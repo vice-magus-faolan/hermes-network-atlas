@@ -15,7 +15,8 @@ from .config import Policy
 from .errors import RequestError
 from .facts import freshness, selected_facts, selection_cte
 from .storage import Store, encode, timestamp
-from .topology import ENDPOINT_KEYS, TopologySnapshot, relation_condition, route_supported
+from .topology import (ENDPOINT_KEYS, TopologySnapshot, relation_condition, route_support_withdrawn,
+                       route_supported)
 
 LABEL_FIELDS = ("canonical_name", "hostname")
 RELATIONSHIPS = {
@@ -38,8 +39,8 @@ UNCERTAINTY = {
     "future_evidence": "All evidence for this link is dated after this read. Check the clocks of the profiles "
                        "that share the store.",
     "stale_evidence": "All selected evidence is older than retention.stale_after_days.",
-    "route_support_withdrawn": "The collected route evidence no longer supports this link; "
-                               "only a separate assertion keeps it listed.",
+    "route_support_withdrawn": "Collected routes once supported this link and no longer do; "
+                               "only separate evidence, such as an assertion, keeps it listed.",
     "several_hosts_recorded": "The hosted device is recorded on several hosts. Atlas cannot tell which is current.",
     "mutual_hosting_recorded": "Each device is also recorded as hosted on the other.",
     "interface_not_recorded": "The interface is unknown on at least one side. No interface or address is guessed.",
@@ -116,7 +117,7 @@ def _interface(store: Store, row, now: datetime) -> dict:
 
 
 def _evidence(store: Store, snapshot: TopologySnapshot, relation, now: datetime) -> list[dict]:
-    """Cite the selected evidence, and say whether collected routes still support the link."""
+    """Cite the selected evidence, and say whether each cited route record still supports the link."""
     facts = selected_facts(store.connection, "relationship", relation["id"], now, store.policy.stale_after_days,
                            store.policy.limits.result_count, field="relationship")
     result = []
@@ -155,7 +156,7 @@ def _hosting_doubts(store: Store, relation) -> dict[str, bool]:
                 others + "=? LIMIT 1", (host, guest)).fetchone() is not None}
 
 
-def _doubts(store: Store, relation, item: dict, now: datetime) -> list[str]:
+def _doubts(store: Store, snapshot: TopologySnapshot, relation, item: dict, now: datetime) -> list[str]:
     cutoff = timestamp(now - timedelta(days=store.policy.stale_after_days))
     evidence, peer = item["evidence"], item["peer"]
     interfaces = [side for side in (item["interface"], item["peer_interface"]) if side]
@@ -163,7 +164,7 @@ def _doubts(store: Store, relation, item: dict, now: datetime) -> list[str]:
         "inferred": item["basis"] == "inference",
         "future_evidence": not evidence,
         "stale_evidence": bool(evidence) and all(entry["observed_at"] < cutoff for entry in evidence),
-        "route_support_withdrawn": any(entry.get("currently_supported") is False for entry in evidence),
+        "route_support_withdrawn": route_support_withdrawn(snapshot, relation),
         **_hosting_doubts(store, relation),
         "interface_not_recorded": len(interfaces) < 2,
         "interface_identity_uncertain": any(side["identity_uncertain"] for side in interfaces),
@@ -193,7 +194,7 @@ def _connection(store: Store, snapshot: TopologySnapshot, relation, device: str,
             "direction": "outgoing" if outgoing else "incoming", "dependency": _dependency(relation, device),
             "peer": peers[relation[sides[1] + "_device"]], "interface": own, "peer_interface": other,
             "basis": _basis(evidence), "evidence": evidence}
-    return {**item, "uncertainty": _doubts(store, relation, item, now)}
+    return {**item, "uncertainty": _doubts(store, snapshot, relation, item, now)}
 
 
 def _relations(store: Store, snapshot: TopologySnapshot, device: str) -> tuple[list, int]:
