@@ -366,9 +366,14 @@ def relation_supported(snapshot: TopologySnapshot, relation) -> bool:
     if store.connection.execute("SELECT 1 FROM observations WHERE entity_id=? AND subject_kind='relationship' "
                                 "AND evidence_kind!='configured_route' LIMIT 1", (relation["id"],)).fetchone():
         return True
+    return route_supported(snapshot, relation, fact)
+
+
+def route_supported(snapshot: TopologySnapshot, relation, fact) -> bool:
+    """Whether an original member of this collected route evidence still supports the exact endpoints."""
     batch = snapshot.batch(fact["batch_id"])
     for member in json.loads(fact["value_json"])["route_evidence_ids"]:
-        store.check_deadline()
+        snapshot.store.check_deadline()
         if member not in batch.routes:
             raise ValueError("relationship lacks route evidence")
         resolved = snapshot.resolve(batch.routes[member][0])

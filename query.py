@@ -18,6 +18,7 @@ from .unresolved import query_evidence
 from .endpoints import endpoint_counts, query_endpoints
 from .topology import TopologySnapshot, query_topology, relation_condition
 from .changes import query_changes
+from .connections import query_connections
 
 QUERY_KEYS = {"view", "device_id", "name", "address", "device_type", "status", "access_method",
               "relationship", "related_to", "text", "limit", "offset", "batch_id", "summary", "since", "until",
@@ -33,7 +34,8 @@ def validate_query(params: object, policy: Policy) -> dict:
     for key, value in result.items():
         if key not in {"limit", "offset", "summary"}:
             _text(value, policy.limits.input_chars, key)
-    _enum(result, "view", ("devices", "status", "history", "unresolved", "endpoints", "topology", "changes"))
+    _enum(result, "view", ("devices", "status", "history", "unresolved", "endpoints", "topology", "changes",
+                           "connections"))
     _enum(result, "device_type", DEVICE_TYPES)
     _enum(result, "status", STATUSES)
     _enum(result, "access_method", ("ssh",))
@@ -60,7 +62,11 @@ def _validate_view(params: dict) -> None:
                "endpoints": {"view", "address", "batch_id", "limit", "offset"},
                "topology": {"view", "address", "batch_id", "limit", "offset"},
                "changes": {"view", "since", "until", "limit", "offset", "evidence_version"},
+               "connections": {"view", "device_id", "limit", "offset"},
                "devices": QUERY_KEYS - {"batch_id", "summary", "since", "until", "evidence_version", "evidence_id"}}
+    if view == "connections" and "device_id" not in params:
+        raise RequestError("device_id: connections view requires one existing device ID; names can repeat, so list "
+                           "every match with the name filter of the devices view and choose")
     if not set(params) <= allowed[view]:
         raise RequestError("view: use only filters supported by the selected query view")
     if params.get("view") == "history" and "device_id" not in params:
@@ -474,6 +480,8 @@ def query(policy: Policy, params: object, *, now: datetime | None = None) -> dic
         return query_topology(policy, args, clock)
     if args.get("view") == "changes":
         return query_changes(policy, args, clock)
+    if args.get("view") == "connections":
+        return query_connections(policy, args, clock)
     if not policy.database.exists():
         if args.get("view") == "history":
             raise RequestError("device_id: select an existing atlas entity")
