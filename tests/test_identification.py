@@ -17,6 +17,7 @@ batches = importlib.import_module("atlas_test_plugin.batches")
 config = importlib.import_module("atlas_test_plugin.config")
 core = importlib.import_module("atlas_test_plugin.core")
 discovery = importlib.import_module("atlas_test_plugin.discovery")
+discovery_parse = importlib.import_module("atlas_test_plugin.discovery_parse")
 identification = importlib.import_module("atlas_test_plugin.identification")
 reconcile = importlib.import_module("atlas_test_plugin.reconcile")
 ssh_identity = importlib.import_module("atlas_test_plugin.ssh_identity")
@@ -826,6 +827,41 @@ class IdentificationTests(AtlasFixture):
                 for text in ("configured_scopes", "CIDR", "local_policy_context"):
                     self.assertNotIn(text, json.dumps(answer["missing"]))
         self.assertIn("configured_scopes", self.no_mac_advice(self.explain(self.ping(1, None, IP_A))))
+
+    def test_only_the_address_row_of_a_local_interface_without_a_mac_gets_address_advice(self):
+        at, second = storage.timestamp(day(1)), self.second_profile()
+        # The collector's own parser splits one interface into address, name and state rows.
+        found = discovery_parse.addresses(json.dumps([{"ifname": "tun0", "operstate": "UNKNOWN", "addr_info": [
+            {"local": IP_A, "prefixlen": 24}]}]).encode(), "192.0.2.0/24", at, self.policy)
+        tunnel = batches.store_batch(self.store, "local_passive", "lab", at, at, "complete", (batches.Probe(
+            "interfaces", "success", at, at, "local_host", "192.0.2.0/24", "local_interface", observations=found),))
+        self.assertEqual(self.apply(tunnel, 1)["unresolved_total_count"], 3)
+
+        def check(address_status, address_candidates):
+            for field, address in (("name", None), ("state", None), ("assignment", IP_A)):
+                for policy in (self.policy, second):
+                    with self.subTest(field=field, local=policy is self.policy, address_status=address_status):
+                        item = self.read({"evidence_id": self.original(tunnel, field)}, policy=policy)["evidence"][0]
+                        self.assertEqual(
+                            (item["subject_anchor"]["kind"], item["batch"]["scope_kind"], item["address"],
+                             item["identity_state"], item["resolved_device_ids"]),
+                            ("unresolved", "network", address, "reconciled_unresolved", []))
+                        answer = self.explain(tunnel, field, policy=policy)
+                        self.assertEqual((self.needs(answer), self.actions(answer)),
+                                         (["universal_mac"], ["leave_unresolved"]))
+                        self.assertEqual((answer["status"], self.judged(answer)),
+                                         (address_status, address_candidates) if address else ("no_candidate", {}))
+                        advice = self.no_mac_advice(answer)
+                        for text in ("through the address", "configured_scopes", "CIDR", "batch is reconciled"):
+                            (self.assertIn if address else self.assertNotIn)(text, advice)
+                        (self.assertNotIn if address else self.assertIn)("no address of its own", advice)
+
+        check("no_candidate", {})
+        # Stored evidence at the address counts only once reconciled, and then only for the address row.
+        later = self.ping(2, MAC_A, IP_A)
+        check("no_candidate", {})
+        self.apply(later, 2)
+        check("no_safe_match", {self.owner(MAC_A): ("weak", ["address"], [])})
 
     def test_shared_profile_reads_the_explanation_without_gaining_authority(self):
         self.ping(0, MAC_A, IP_A, apply=True)

@@ -354,17 +354,23 @@ def _candidates(store: Store, signals: Signals, named: str | None, now: datetime
     return sorted(result, key=lambda entry: (ASSESSMENTS.index(entry["assessment"]), entry["device_id"]))
 
 
-def _no_mac(batch: dict) -> str:
+def _no_mac(item: dict) -> str:
     """Say what could still help a subject without a MAC, and which profile could supply it.
 
-    Address support needs the observation's own SAME_SCOPE, which includes the profile. An
-    SSH interface can lack a MAC too, but its scope is an alias, so no network advice fits.
+    Address support needs the observation's own address and SAME_SCOPE, which includes the
+    profile. An SSH interface can lack a MAC too, but its scope is an alias, so no network
+    advice fits. A local interface's name and state are separate rows without an address.
     """
+    batch = item["batch"]
     meaning = "The observation reported no MAC. An address alone cannot identify a device."
     if batch["scope_kind"] != "network":
         return meaning
+    if not item["address"]:
+        return ("The observation reported no MAC and has no address of its own. An address in another row of the same "
+                "batch does not count for this one, so later evidence at that address cannot suggest a device here.")
     meaning += (" Later evidence with a universal MAC could suggest one through the address, but never relabels this "
-                "observation. It must come from the same network and the profile that collected this observation. ")
+                "observation. It must come from the same network and the profile that collected this observation, and "
+                "counts only after its own batch is reconciled. ")
     if not batch["local_policy_context"]:
         return meaning + (
             "That is another profile (batch.local_policy_context is false): evidence collected under the current "
@@ -380,7 +386,7 @@ def _no_mac(batch: dict) -> str:
 def _missing(item: dict, signals: Signals, usable: bool) -> list[dict]:
     """Name what the existing rules still need; never suggest that more weak evidence is enough."""
     identity = (
-        ("universal_mac", item["subject_anchor"]["kind"] == "unresolved", _no_mac(item["batch"])),
+        ("universal_mac", item["subject_anchor"]["kind"] == "unresolved", _no_mac(item)),
         ("universal_mac", signals.mac is not None and not signals.stable,
          "The observed MAC is private/randomized or otherwise not a stable identity."),
         ("unique_interface", signals.stable and (signals.repeated_in_batch or len(signals.interfaces) > 1),
