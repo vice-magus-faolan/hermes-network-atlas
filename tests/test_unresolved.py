@@ -503,6 +503,10 @@ class UnresolvedEvidenceTests(unittest.TestCase):
         small = replace(self.policy, limits=replace(self.policy.limits, result_count=1))
         with self.assertRaisesRegex(ValueError, "candidates"):
             self.rows(policy=small, batch_id=batch)
+        # The summary lists no candidates, so it hides none: it counts the conflict instead.
+        summary = self.read(policy=small, batch_id=batch, summary=True)["summary"]
+        self.assertEqual((summary["current_unresolved_observation_count"],
+                          summary["uncertainty"]["reasons"][0]["conflicting_observation_count"]), (1, 1))
         small = replace(self.policy, limits=replace(self.policy.limits, output_bytes=128))
         with self.assertRaisesRegex(ValueError, "application"):
             self.rows(policy=small, batch_id=batch)

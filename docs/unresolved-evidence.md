@@ -103,6 +103,8 @@ return no evidence rows (`omitted_count=total_count`, `has_more=false`); follow
 `detail_query`, removing summary, to page all originals. Summary work is restricted
 to one batch under the existing observations, operation and byte ceilings; an
 over-limit batch refuses rather than returning a deceptively complete prefix.
+It counts conflicting observations without listing candidates, so more candidates
+than `result_count` refuse only the detail response, not the summary.
 Unrelated batches do not consume that batch's observation ceiling. Detail
 pagination remains usable independently of this optional summary ceiling.
 

@@ -154,6 +154,26 @@ class HealthTests(AtlasFixture):
     def problems(self, result):
         return {name: item["count"] for name, item in self.findings(result).items() if item["count"]}
 
+    def example(self, name, policy=None):
+        """The only example of one finding."""
+        example, = self.findings(self.health(policy=policy))[name]["examples"]
+        return example
+
+    def supporting(self, example, policy=None):
+        """Follow every record that a conflict points to, and return them by evidence ID."""
+        found = {}
+        for record in example["supporting_records"]:
+            answer = self.read(record["evidence_query"], policy=policy)
+            self.assertNotIn("error", answer)
+            self.assertEqual((record["evidence_query"]["device_id"], answer["observations"][-1]["id"]),
+                             (record["device_id"], record["evidence_id"]))
+            found[record["evidence_id"]] = {**answer["observations"][-1], "device_id": record["device_id"]}
+        self.assertEqual(len(found), len(example["supporting_records"]))
+        return found
+
+    def limited(self, **limits):
+        return replace(self.policy, limits=replace(self.policy.limits, **limits))
+
     def states(self, result):
         return {name: count for name, count in result["collection"]["state_counts"].items() if count}
 
@@ -206,19 +226,18 @@ class HealthTests(AtlasFixture):
         shared, = found["address_conflicts"]["examples"]
         self.assertEqual((shared["address"], {item["device"]["device_id"] for item in shared["assignments"]}),
                          (IP_A, {ids["a"], ids["b"]}))
-        listed = self.read(shared["evidence_query"])["devices"]
-        self.assertEqual({item["evidence"]["id"] for item in shared["assignments"]}, {
-            address["observation_id"] for device in listed for interface in device["interfaces"]
-            for address in interface["addresses"] if address["ownership_conflict"]})
+        records = self.supporting(shared)
+        self.assertEqual(set(records), {item["evidence"]["id"] for item in shared["assignments"]})
+        self.assertEqual({(item["device_id"], item["value"]["address"]) for item in records.values()},
+                         {(ids["a"], IP_A), (ids["b"], IP_A)})
 
         field, = found["field_conflicts"]["examples"]
         self.assertEqual((field["device"]["device_id"], field["device"]["hostname"], field["field"]),
                          (ids["a"], None, "hostname"))
         self.assertEqual({(item["id"], item["value"], item["confidence"]) for item in field["evidence"]},
                          {(ids["one"], "one", "observed"), (ids["two"], "two", "observed")})
-        detail = self.read(field["evidence_query"])["devices"][0]["fields"]["hostname"]
-        self.assertTrue(detail["conflict"])
-        self.assertEqual({item["id"] for item in detail["evidence"]}, {ids["one"], ids["two"]})
+        self.assertEqual({key: item["value"] for key, item in self.supporting(field).items()},
+                         {ids["one"]: "one", ids["two"]: "two"})
 
         unresolved = found["unresolved_identities"]
         self.assertEqual(unresolved["breakdown"], {
@@ -361,13 +380,14 @@ class HealthTests(AtlasFixture):
         mac, = found["mac_conflicts"]["examples"]
         self.assertEqual((mac["mac_address"], {item["device_id"] for item in mac["devices"]}),
                          (MAC_A, {first, second, old}))
-        detail = self.read(mac["devices"][0]["evidence_query"])["devices"][0]["interfaces"][0]
-        self.assertEqual((detail["mac_address"], detail["identity_uncertain"]), (MAC_A, True))
+        self.assertEqual({(item["device_id"], item["field"], item["value"]) for item in self.supporting(mac).values()},
+                         {(device, "mac_address", MAC_A) for device in (first, second, old)})
         alias, = found["ssh_alias_conflicts"]["examples"]
         self.assertEqual((alias["alias"], alias["local_policy_context"],
                           {item["device_id"] for item in alias["devices"]}), ("lab-router", True, {first, second}))
-        self.assertTrue(self.read(alias["devices"][0]["evidence_query"])["devices"][0]["access"][0][
-            "ambiguous_association"])
+        self.assertEqual({(item["device_id"], item["value"], item["confidence"])
+                          for item in self.supporting(alias).values()},
+                         {(device, "lab-router", "user_supplied") for device in (first, second)})
         host, = found["unresolved_identities"]["examples"]
         self.assertEqual((host["subject"], host["evidence"]["batch_id"], set(host["candidate_device_ids"])),
                          ({"kind": "host", "value": "lab-router"}, batch, {first, second}))
@@ -387,6 +407,175 @@ class HealthTests(AtlasFixture):
         self.assertEqual((item["subject"], item["candidate_device_ids"], item["address_on_record"]),
                          ({"kind": "mac", "value": MAC_B}, [self.owner(MAC_B)], True))
         self.assertEqual(found["breakdown"]["ordinary_host_interface_count"], 1)
+
+    def test_run_whose_interfaces_belong_to_several_devices_has_an_unresolved_host(self):
+        self.ping(15, [(MAC_A, IP_A), (MAC_B, IP_B)])
+        run = [("eth0", MAC_A, IP_A), ("tun0", PRIVATE_MAC, IP_PHONE)]
+        self.passive(17, run)
+        found = self.findings(self.health())["unresolved_identities"]
+        self.assertEqual((found["count"], found["breakdown"]["ordinary_host_interface_count"]), (0, 1))
+
+        # The same private interface, but now nothing says which of two devices has it.
+        self.passive(18, [*run, ("eth1", MAC_B, IP_B)])
+        saved = json.loads(self.store.connection.execute(
+            "SELECT result_json FROM applications ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+        self.assertIn({"reason": "local_host_multiple_devices",
+                       "candidate_device_ids": sorted((self.owner(MAC_A), self.owner(MAC_B)))}, saved["conflicting"])
+        self.assertEqual({tuple(entry["candidate_device_ids"]) for entry in saved["unresolved"]}, {()})
+        host = self.example("unresolved_identities")
+        self.assertEqual((host["subject"], host["observation_count"], host["candidate_device_ids"]),
+                         ({"kind": "host", "value": "lab"}, 2, []))
+        self.assertIn("host it ran on", host["reason"])
+        original, = self.read(host["evidence_query"])["evidence"]
+        self.assertEqual((original["id"], original["identity_state"]), (host["evidence"]["id"], "reconciled_unresolved"))
+
+        # More private interfaces and a repeated run are more records of the one unresolved host.
+        self.passive(19, [*run, ("eth1", MAC_B, IP_B), ("tun1", "02:00:5e:00:00:02", IP_CACHED)])
+        found = self.findings(self.health())["unresolved_identities"]
+        self.assertEqual((found["count"], found["examples"][0]["observation_count"],
+                          found["breakdown"]["ordinary_host_interface_count"]), (1, 4, 0))
+
+    def test_run_that_reports_only_addresses_still_identifies_its_host(self):
+        for number, macs, expected in ((18, (MAC_A,), (0, 1)), (19, (MAC_A, MAC_B), (1, 0))):
+            with self.subTest(macs=macs):
+                self.ping(number - 3, [(MAC_A, IP_A), (MAC_B, IP_B)])
+                self.save("local_passive", number, (self.probe(
+                    number, "ip_addr", "local_interface", ("local_host", "192.0.2.0/24"),
+                    [self.sighting(number, mac, IP_C) for mac in (*macs, PRIVATE_MAC)]),))
+                found = self.findings(self.health())["unresolved_identities"]
+                # An address record alone also says which device the run's own interface belongs to.
+                self.assertEqual((found["count"], found["breakdown"]["ordinary_host_interface_count"]), expected)
+
+    def crowded(self):
+        """Every conflict at once, on devices whose details do not fit one small page."""
+        other = core.create_device(self.store, "Other", now=NOW)["device_id"]
+        for device in (self.device, other):
+            interface = core.add_interface(self.store, device, "eth0", MAC_C, now=NOW)
+            core.add_address(self.store, interface, IP_C, 24, now=NOW)
+            self.update("ssh_alias", "lab-router", device=device)
+        # Of three records two agree, so showing the latest two would hide the disagreement.
+        for source, value, number in (("ssh:one", "old", 1), ("ssh:two", "new", 2), ("ssh:three", "new", 3)):
+            self.hostname(self.device, value, source, number)
+        return other, self.ssh(18), self.ping(19, [(None, IP_C)], failures=[("timeout", "deadline_exceeded")])
+
+    def test_advertised_queries_answer_within_the_limits_that_bound_the_examples(self):
+        other, inspected, pinged = self.crowded()
+        devices = {self.device, other}
+        for count in (1, 2, 100):
+            with self.subTest(result_count=count):
+                policy = self.limited(result_count=count)
+                result = self.health(policy=policy)
+                self.assertEqual(self.problems(result), {
+                    "stale_devices": 1, "address_conflicts": 1, "field_conflicts": 1, "mac_conflicts": 1,
+                    "ssh_alias_conflicts": 1, "unresolved_identities": 2, "incomplete_coverage": 1,
+                    "unknown_coverage": 1})
+                found = self.findings(result)
+                for name, items, omitted in (("address_conflicts", "assignments", "omitted_assignment_count"),
+                                             ("mac_conflicts", "devices", "omitted_device_count"),
+                                             ("ssh_alias_conflicts", "devices", "omitted_device_count")):
+                    example, = found[name]["examples"]
+                    self.assertEqual((len(example[items]), example[omitted]), (min(count, 2), 2 - min(count, 2)))
+                    # Both sides of the conflict are within reach, even when only one is shown.
+                    self.assertEqual({item["device_id"] for item in self.supporting(example, policy).values()}, devices)
+                field, = found["field_conflicts"]["examples"]
+                self.assertEqual((len(field["evidence"]), field["omitted_evidence_count"]),
+                                 (min(count, 3), 3 - min(count, 3)))
+                self.assertEqual({item["value"] for item in self.supporting(field, policy).values()}, {"old", "new"})
+                stale, = found["stale_devices"]["examples"]
+                self.assertEqual(self.read(stale["evidence_query"], policy=policy)["observations"][-1]["id"],
+                                 stale["last_sighting"]["id"])
+                run = self.read(found["incomplete_coverage"]["examples"][0]["evidence_query"], policy=policy)
+                self.assertEqual((run["batch"]["id"], run["batch"]["probe_summary"]["outcome_counts"]["timeout"]),
+                                 (pinged, 1))
+
+        # The device details and the explanation still refuse rather than hide a record or candidate.
+        tight = self.limited(result_count=1)
+        for params in ({"device_id": self.device}, {"address": IP_C}, {"view": "unresolved", "batch_id": inspected}):
+            self.assertIn("bounds", self.read(params, policy=tight)["error"])
+
+    def test_unresolved_example_opens_its_run_when_its_candidates_exceed_the_limit(self):
+        _, inspected, pinged = self.crowded()
+        for count in (1, 2):
+            policy = self.limited(result_count=count)
+            examples = []
+            for offset in range(2):
+                page = self.health(policy=policy, limit=1, offset=offset)
+                found = self.findings(page)["unresolved_identities"]
+                self.assertEqual((found["count"], found["omitted_count"]), (2, 1))
+                examples += found["examples"]
+            for item, batch in zip(sorted(examples, key=lambda item: item["subject"]["kind"], reverse=True),
+                                   (inspected, pinged), strict=True):
+                with self.subTest(result_count=count, subject=item["subject"]):
+                    self.assertEqual((len(item["candidate_device_ids"]), item["omitted_candidate_count"]), (1, 1))
+                    explained = {"view": "unresolved", "evidence_id": item["evidence"]["id"]}
+                    answer = self.read(item["evidence_query"], policy=policy)
+                    if count == 2:
+                        self.assertEqual(item["evidence_query"], explained)
+                        self.assertEqual(len(answer["identification"]["candidates"]), 2)
+                        continue
+                    self.assertIn("bounds", self.read(explained, policy=policy)["error"])
+                    records = item["observation_count"]
+                    self.assertEqual((answer["batch"]["id"], answer["total_count"],
+                                      answer["summary"]["current_unresolved_observation_count"]),
+                                     (batch, records, records))
+                    reason, = answer["summary"]["uncertainty"]["reasons"]
+                    self.assertEqual(reason["conflicting_observation_count"], records)
+
+    def test_cli_follows_the_same_queries_under_tight_limits(self):
+        self.crowded()
+        self.raw["limits"]["result_count"] = 1
+        (self.home / "network-atlas" / "config.yaml").write_text(json.dumps(self.raw))
+        code, result = self.cli(["query", "--query-json", '{"view":"health"}'])
+        self.assertEqual((code, result), (0, self.health(policy=self.limited(result_count=1))))
+        asked = []
+        for item in self.findings(result).values():
+            for example in item["examples"]:
+                asked += [entry["evidence_query"] for entry in example.get("supporting_records", [example])]
+        self.assertEqual(len(asked), 12)
+        for params in asked:
+            code, answer = self.cli(["query", "--query-json", json.dumps(params)])
+            self.assertEqual((code, "error" in answer), (0, False), (params, answer))
+
+    def test_no_query_is_advertised_when_the_limits_reach_no_answer(self):
+        self.crowded()
+        last = self.example("stale_devices")["evidence_query"]["offset"]
+        self.assertGreater(last, 3)
+        # A larger page still ends with the record. A smaller one would show only unrelated older records.
+        reached = self.example("stale_devices", self.limited(page_offset=2))
+        self.assertEqual((reached["evidence_query"]["limit"], reached["evidence_query"]["offset"]), (last - 1, 2))
+        self.assertEqual(self.read(reached["evidence_query"])["observations"][-1]["id"], reached["last_sighting"]["id"])
+        beyond = self.example("stale_devices", self.limited(page_offset=2, result_count=2))
+        self.assertEqual((beyond["evidence_query"], beyond["last_sighting"]), (None, reached["last_sighting"]))
+        # The summary of a run refuses more originals than limits.observations.
+        self.ping(19.5, [(None, IP_ONLY), (None, IP_A)], failures=[("timeout", "deadline_exceeded")])
+        self.assertIsNotNone(self.example("incomplete_coverage", self.limited(observations=2))["evidence_query"])
+        run = self.example("incomplete_coverage", self.limited(observations=1))
+        self.assertEqual((run["evidence_query"], run["shortfalls"][0]["check_count"]), (None, 1))
+
+    def test_device_history_lists_every_kind_of_attached_record(self):
+        anchor = batches.Anchor("alias", "lab-router", str(self.policy.home))
+        route = {"dst": "default", "gateway": IP_B, "dev": "eth0", "type": "unicast", "table": "main", "metric": 0,
+                 "unsupported": 0}
+        neighbor = {"dst": IP_B, "lladdr": MAC_B, "dev": "eth0", "state": "REACHABLE"}
+        inventory = [batches.Observation("device", anchor, "ssh_alias", "lab-router", stamp(1)),
+                     batches.Observation("interface", batches.Anchor("mac", MAC_A), "name", "eth0", stamp(1)),
+                     self.sighting(1, MAC_A, IP_A)]
+        self.save("ssh", 1, tuple(
+            self.probe(1, name, "ssh_response", ("exact_target", "lab-router"), found) for name, found in (
+                ("ssh_address", inventory),
+                ("ssh_route", [batches.Observation("route", anchor, "configuration", tuple(route.items()), stamp(1))]),
+                ("ssh_neigh", [batches.Observation("neighbor", anchor, "cache", tuple(neighbor.items()), stamp(1))]))),
+            scope="lab-router")
+        host = self.owner(MAC_A)
+        self.update("relationship", {"target_device": host, "relationship_type": "hosted_on"})
+        kinds = {row["id"]: row["subject_kind"] for row in self.store.connection.execute(
+            "SELECT id,subject_kind FROM observations WHERE entity_id IS NOT NULL")}
+        listed = {device: {item["id"] for item in self.read({"view": "history", "device_id": device})["observations"]}
+                  for device in (self.device, host)}
+        self.assertEqual({kinds[key] for key in listed[host]},
+                         {"device", "interface", "address", "route", "neighbor", "relationship"})
+        self.assertEqual(listed[host] | listed[self.device], set(kinds))
+        self.assertEqual({kinds[key] for key in listed[self.device]}, {"device", "relationship"})
 
     def test_current_unresolved_matches_the_unresolved_view_for_any_application_order(self):
         for seed in range(6):

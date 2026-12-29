@@ -601,7 +601,7 @@ Shortened synthetic output:
 
 ```json
 {"as_of": "2026-10-20T12:00:00.000000Z", "stale_before": "2026-10-06T12:00:00.000000Z",
- "needs_attention": ["stale_devices", "address_conflicts", "unresolved_identities", "incomplete_coverage"],
+ "needs_attention": ["stale_devices", "address_conflicts", "unresolved_identities", "incomplete_coverage", "unknown_coverage"],
  "shared_history": {"device_count": 5, "device_status_counts": {"observed": 3, "stale": 1, "known": 1, "retired": 0},
    "findings": [
      {"finding": "stale_devices", "count": 1, "unit": "devices", "omitted_count": 0, "examples": [
@@ -620,10 +620,28 @@ Shortened synthetic output:
 1. Read `needs_attention`. It names every finding with a count above zero.
 2. For each one read `count` with its `unit`, then `meaning` and the `reason` of each
    example.
-3. Pass an example's `evidence_query` unchanged to `query --query-json` or
-   `network_query` to read the records behind it. Cited evidence keeps its `id`,
-   `source`, `confidence` and `qualified`, so observations, operator assertions and
-   inference stay distinguishable.
+3. Pass an `evidence_query` unchanged to `query --query-json` or `network_query` to
+   read the records behind an example. Cited evidence keeps its `id`, `source`,
+   `confidence` and `qualified`, so observations, operator assertions and inference
+   stay distinguishable.
+
+What an `evidence_query` opens depends on the finding:
+
+- Stale devices: the history page of the device that ends with its last direct evidence.
+- Conflicts: each entry of `supporting_records` has its own query, for the history page
+  of `device_id` that ends with the record `evidence_id`. The first two entries always
+  disagree or belong to different devices, even when `limit` is 1 and the example shows
+  only one side.
+- Unresolved identities: the explanation of that record, with its candidate devices. If
+  that would refuse, for example because there are more candidates than
+  `limits.result_count`, the query opens the summary of the record's run instead. The
+  summary counts conflicts without listing candidates; `omitted_candidate_count` in the
+  example says how many are not shown.
+- Collection findings: the summary of the latest run, or `view=status` when there is none.
+
+`evidence_query` is null when local limits reach no answer: the record is beyond
+`limits.page_offset`, or the run is larger than `limits.observations` or
+`limits.output_bytes`. The example still cites the record or run.
 
 `shared_history` covers every record in the selected store, whichever profile
 collected it:
@@ -660,8 +678,8 @@ it does not judge their coverage.
 
 Limits:
 
-- `limit` (default 5) sets the examples per finding and the records inside each example.
-  `offset` pages the examples of every finding together; continue while `has_more` is
+- `limit` (default 5) sets the examples per finding and the records inside each example,
+  except that `supporting_records` has at least two entries. `offset` pages the examples of every finding together; continue while `has_more` is
   true. Counts always cover everything. Pages are separate reads, so repeat from offset 0
   if evidence was saved in between.
 - Findings can overlap. A misassigned alias also leaves its inspected host unresolved. Do
@@ -671,7 +689,9 @@ Limits:
   cache, entries whose newest evidence is stale, and addresses that some device currently
   holds. The same machine can appear once by MAC and once by address.
 - `ordinary_host_interface_count` counts loopback, virtual and other interfaces without a
-  unique stable MAC on hosts that are themselves identified. They are not findings.
+  unique stable MAC on hosts that are themselves identified. They are not findings. If a
+  run's own interfaces are recorded on several devices, its host is not identified: all
+  its unresolved interface records count together as one unresolved host.
 - The usual ping run is stored as `partial`, because network and broadcast addresses are
   never checked. If nothing else is missing, its state is `current_except_excluded`,
   which is not a finding.
@@ -683,6 +703,8 @@ Limits:
 - Work grows with stored history. An exceeded operation deadline or a response over
   `limits.output_bytes` refuses instead of returning a partial answer. A smaller `limit`
   helps with the byte limit.
+- An `evidence_query` is chosen for the records stored at that moment. Evidence added
+  later can shift a history page, so compare the returned `id`, or ask again.
 - No finding means that none is recorded, not that the network is healthy.
 
 ### What changed since last week

@@ -4,6 +4,8 @@
 Every rule is one that another view already applies: device freshness, canonical fact
 selection, current address assignments, alias anchors and unresolved lineage. Each query
 returns one row per counted unit, so counts are exact and only examples are paged.
+An advertised query must answer within the same limits, so conflicts point to single
+history records: device details refuse a device that has more records than one page.
 Shared history and this profile's own collection status are never mixed.
 """
 from __future__ import annotations
@@ -17,7 +19,8 @@ import time
 from .batches import reconciliation_scopes
 from .config import Policy
 from .facts import DEVICE_HISTORY, evidence, freshness, selection_cte
-from .storage import Store, response_json, timestamp
+from .storage import Store, encode, response_json, timestamp
+from .unresolved import explains
 
 # finding: (counted unit, meaning)
 FINDINGS = {
@@ -70,15 +73,18 @@ _LATEST_RUNS = """SELECT r.*,EXISTS (SELECT 1 FROM applications p WHERE p.batch_
 # Collector labels such as neighbor_3 are positions in one run. Counting by MAC or
 # address instead keeps a repeated sighting one entry. A host's own loopback or
 # virtual interface is not an unidentified machine unless it matches another device.
+# A run whose own interfaces belong to several devices has no identified host.
 _UNRESOLVED = """WITH saved AS (
     SELECT json_extract(e.value,'$.evidence_id') AS evidence_id,
       MIN(COALESCE(json_extract(e.value,'$.candidate_device_ids'),'[]')) AS candidates
     FROM applications p,json_each(p.result_json,'$.unresolved') e GROUP BY 1),
   hosts AS (
     SELECT c.batch_id,MIN(COALESCE(i.device_id,c.entity_id)) AS host
-    FROM observations c LEFT JOIN interfaces i ON c.subject_kind='interface' AND i.id=c.entity_id
-    WHERE c.batch_id IS NOT NULL AND c.entity_id IS NOT NULL AND c.subject_kind IN ('device','interface')
-      AND c.evidence_kind IN ('ssh_response','local_interface') GROUP BY c.batch_id),
+    FROM observations c LEFT JOIN addresses a ON c.subject_kind='address' AND a.id=c.entity_id
+      LEFT JOIN interfaces i ON i.id=COALESCE(a.interface_id,c.entity_id)
+    WHERE c.batch_id IS NOT NULL AND c.entity_id IS NOT NULL AND c.subject_kind IN ('device','interface','address')
+      AND c.evidence_kind IN ('ssh_response','local_interface') GROUP BY c.batch_id
+    HAVING COUNT(DISTINCT COALESCE(i.device_id,c.entity_id))=1),
   originals AS (
     SELECT o.*,b.policy_context,b.scope_kind,b.scope_name,json_extract(o.subject_anchor,'$.kind') AS anchor_kind,
       MAX(o.observed_at) OVER (PARTITION BY b.policy_context,o.subject_kind,o.subject_anchor,
@@ -156,9 +162,29 @@ class _Read:
     def page(self, rows: Iterable) -> tuple[list, int]:
         return _slice(rows, self.offset, self.limit)
 
-    def sample(self, rows: Iterable) -> tuple[list, int]:
-        """Bound the detail inside one example, always from its start."""
-        return _slice(rows, 0, self.limit)
+    def conflict(self, rows: Iterable) -> tuple[list, int, list]:
+        """Bound the detail inside one example, count all of it and point to its records.
+
+        `rows` start with records that disagree. One record cannot show a conflict, so
+        at least two are pointed to even when the limit lets only one be shown.
+        """
+        kept, total = _slice(rows, 0, max(2, self.limit))
+        return kept[:self.limit], total, [
+            {"device_id": row["device_id"], "evidence_id": row["id"], "evidence_query": self.record(row)}
+            for row in kept]
+
+    def record(self, row) -> dict | None:
+        """The history page that ends with this record of row's device, or None beyond the page limits."""
+        if row["id"] is None:
+            return None
+        before, = next(self.rows(
+            "SELECT COUNT(*) FROM observations WHERE " + DEVICE_HISTORY +
+            " AND (observed_at<:at OR (observed_at=:at AND id<:id))",
+            {"device": row["device_id"], "at": row["observed_at"], "id": row["id"]}))
+        offset = min(before, self.policy.limits.page_offset)
+        limit = before - offset + 1
+        return ({"view": "history", "device_id": row["device_id"], "limit": limit, "offset": offset}
+                if limit <= self.policy.limits.result_count else None)
 
     def device(self, device: str) -> dict:
         """Name a device without choosing between conflicting labels."""
@@ -177,10 +203,6 @@ def _finding(name: str, count: int, examples: list, **detail: object) -> dict:
             "examples": examples, "omitted_count": count - len(examples)}
 
 
-def _device_query(device: str) -> dict:
-    return {"view": "devices", "device_id": device}
-
-
 def _stale(read: _Read) -> tuple[dict, dict]:
     """Count every device once by its freshness and list the stale ones, latest first."""
     counts: dict[str, int] = dict.fromkeys(("observed", "stale", "known", "retired"), 0)
@@ -194,23 +216,15 @@ def _stale(read: _Read) -> tuple[dict, dict]:
     rows, count = read.page(stale())
     examples = []
     for row in rows:
-        sighting, query = _last_sighting(read, row)
-        examples.append({"device": read.device(row["id"]), "last_sighting": sighting, "evidence_query": query,
+        # The record behind last_seen.
+        record = next(read.rows(
+            "SELECT *,:device AS device_id FROM observations WHERE " + DEVICE_HISTORY +
+            " AND subject_kind<>'relationship' AND qualified=1 AND observed_at=:at ORDER BY id LIMIT 1",
+            {"device": row["id"], "at": row["last_seen"]}), None)
+        examples.append({"device": read.device(row["id"]), "last_sighting": _cited(record) if record else None,
+                         "evidence_query": read.record(record) if record else None,
                          "reason": f"The last direct evidence is from {row['last_seen']}."})
     return counts, _finding("stale_devices", count, examples)
-
-
-def _last_sighting(read: _Read, device) -> tuple[dict | None, dict]:
-    """Find the record behind last_seen and its exact place in the device's history."""
-    bindings = {"device": device["id"], "at": device["last_seen"]}
-    query = {"view": "history", "device_id": device["id"]}
-    row = next(read.rows("SELECT * FROM observations WHERE " + DEVICE_HISTORY + " AND subject_kind<>'relationship' "
-                         "AND qualified=1 AND observed_at=:at ORDER BY id LIMIT 1", bindings), None)
-    if row is None:
-        return None, query
-    before, = next(read.rows("SELECT COUNT(*) FROM observations WHERE " + DEVICE_HISTORY +
-                             " AND (observed_at<:at OR (observed_at=:at AND id<:id))", {**bindings, "id": row["id"]}))
-    return _cited(row), {**query, "limit": 1, "offset": before} if before <= read.policy.limits.page_offset else query
 
 
 def _address_conflicts(read: _Read) -> dict:
@@ -221,17 +235,19 @@ def _address_conflicts(read: _Read) -> dict:
         "GROUP BY a.address HAVING devices>1 AND MIN(d.retired)=0 ORDER BY a.address"))
     examples = []
     for row in rows:
-        held, total = read.sample(read.rows(
+        held, total, records = read.conflict(read.rows(
             "SELECT o.*,a.id AS assignment_id,a.last_seen,i.id AS interface_id,i.device_id FROM addresses a "
             "JOIN interfaces i ON i.id=a.interface_id JOIN observations o ON o.id=a.observation_id "
-            "WHERE a.address=? AND a.ended_at IS NULL ORDER BY a.last_seen DESC,a.id", (row["address"],)))
+            "WHERE a.address=? AND a.ended_at IS NULL "
+            "ORDER BY ROW_NUMBER() OVER (PARTITION BY i.device_id ORDER BY a.last_seen DESC,a.id),"
+            "a.last_seen DESC,a.id",
+            (row["address"],)))
         examples.append({
             "address": row["address"], "reason": f"{row['devices']} devices currently hold this address.",
             "assignments": [{"device": read.device(item["device_id"]), "interface_id": item["interface_id"],
                              "assignment_id": item["assignment_id"], "last_seen": item["last_seen"],
                              "evidence": _cited(item)} for item in held],
-            "omitted_assignment_count": total - len(held),
-            "evidence_query": {"view": "devices", "address": row["address"]}})
+            "omitted_assignment_count": total - len(held), "supporting_records": records})
     return _finding("address_conflicts", count, examples)
 
 
@@ -247,21 +263,35 @@ def _field_conflicts(read: _Read) -> dict:
     for row in rows:
         cte, bindings = selection_cte(read.now, read.policy.stale_after_days,
                                       subject=(row["subject_kind"], row["entity_id"]), field=row["field"])
-        chosen, total = read.sample(read.rows(cte + "SELECT * FROM chosen ORDER BY observed_at DESC,id", bindings))
+        chosen, total, records = read.conflict(read.rows(
+            cte + "SELECT *,? AS device_id FROM chosen ORDER BY "
+            "ROW_NUMBER() OVER (PARTITION BY value_json ORDER BY observed_at DESC,id),observed_at DESC,id",
+            (*bindings, row["device_id"])))
         examples.append({
             "device": read.device(row["device_id"]), "field": row["field"],
             "interface_id": row["entity_id"] if row["subject_kind"] == "interface" else None,
             "reason": f"{total} equally ranked records do not all give the same value.",
             "evidence": [_cited(item) for item in chosen], "omitted_evidence_count": total - len(chosen),
-            "evidence_query": _device_query(row["device_id"])})
+            "supporting_records": records})
     return _finding("field_conflicts", count, examples)
 
 
-def _owners(read: _Read, sql: str, bindings: tuple) -> dict:
-    """List the devices that share an identifier, each with its own supporting query."""
-    rows, total = read.sample(read.rows(sql, bindings))
-    return {"devices": [{**read.device(row["device_id"]), "evidence_query": _device_query(row["device_id"])}
-                        for row in rows], "omitted_device_count": total - len(rows)}
+def _owners(read: _Read, sql: str, bindings: tuple | dict) -> dict:
+    """List the devices that share an identifier, each with the record that gives it to that device."""
+    rows, total, records = read.conflict(read.rows(sql, bindings))
+    return {"devices": [{**read.device(row["device_id"]), "evidence": _cited(row) if row["id"] else None}
+                        for row in rows], "omitted_device_count": total - len(rows), "supporting_records": records}
+
+
+# The best record of :mac on each device: on an interface that has it or an address of one.
+_MAC_OWNERS = """SELECT * FROM (
+    SELECT o.*,i.device_id,ROW_NUMBER() OVER (PARTITION BY i.device_id
+      ORDER BY o.qualified DESC,o.observed_at DESC,o.id) AS position
+    FROM interfaces i LEFT JOIN observations o ON o.subject_kind IN ('interface','address')
+      AND o.entity_id IN (SELECT i.id UNION ALL SELECT a.id FROM addresses a WHERE a.interface_id=i.id)
+      AND (o.subject_anchor=:anchor OR (o.field='mac_address' AND o.value_json=:value))
+    WHERE i.mac_address=:mac)
+  WHERE position=1 ORDER BY device_id"""
 
 
 def _mac_conflicts(read: _Read) -> dict:
@@ -271,8 +301,10 @@ def _mac_conflicts(read: _Read) -> dict:
         "GROUP BY i.mac_address HAVING devices>1 AND MIN(d.retired)=0 ORDER BY i.mac_address"))
     return _finding("mac_conflicts", count, [{
         "mac_address": row["mac_address"], "reason": f"{row['devices']} devices have an interface with this MAC.",
-        **_owners(read, "SELECT DISTINCT device_id FROM interfaces WHERE mac_address=? ORDER BY device_id",
-                  (row["mac_address"],))} for row in rows])
+        **_owners(read, _MAC_OWNERS, {
+            "mac": row["mac_address"], "value": encode(row["mac_address"]),
+            "anchor": encode({"kind": "mac", "value": row["mac_address"], "policy_context": None})})}
+        for row in rows])
 
 
 def _alias_conflicts(read: _Read) -> dict:
@@ -285,7 +317,7 @@ def _alias_conflicts(read: _Read) -> dict:
     return _finding("ssh_alias_conflicts", count, [{
         "alias": row["alias"], "local_policy_context": row["policy_context"] == read.context,
         "reason": f"{row['devices']} devices are mapped to this alias.",
-        **_owners(read, "SELECT DISTINCT a.device_id " + anchors + " AND a.policy_context=? AND a.alias=? "
+        **_owners(read, "SELECT o.*,a.device_id " + anchors + " AND a.policy_context=? AND a.alias=? "
                   "ORDER BY a.device_id", (row["policy_context"], row["alias"]))} for row in rows])
 
 
@@ -297,6 +329,16 @@ def _unresolved_reason(row, candidates: list) -> str:
     if row["subject_type"] == "address":
         return "Only an IP address was recorded, without a MAC. An address alone identifies no device."
     return "The MAC is private, shared or ambiguous, so it identifies no device."
+
+
+def _identity_query(read: _Read, original) -> dict | None:
+    """Explain the record itself or, if that would refuse, open its run's summary, which only counts candidates."""
+    if read.store is not None and explains(read.store, original["id"], read.now):
+        return {"view": "unresolved", "evidence_id": original["id"]}
+    query = _run_query(read, original["batch_id"])
+    if query is not None and original["subject_kind"] == "address":
+        query["address"] = json.loads(original["value_json"])["address"]
+    return query
 
 
 def _unresolved(read: _Read) -> dict:
@@ -327,7 +369,7 @@ def _unresolved(read: _Read) -> dict:
             "candidate_device_ids": candidates[:read.limit],
             "omitted_candidate_count": max(0, len(candidates) - read.limit),
             "evidence": _cited(original),
-            "evidence_query": {"view": "unresolved", "evidence_id": row["evidence_id"]}})
+            "evidence_query": _identity_query(read, original)})
     return _finding("unresolved_identities", count, examples, breakdown=tally)
 
 
@@ -358,9 +400,17 @@ def _coverage_state(read: _Read, run, shortfalls: list[dict]) -> str:
     return "current" if run["completion"] == "complete" else "current_except_excluded"
 
 
-def _run_query(run) -> dict:
-    """The batch summary reports this run's probe outcomes, also when it found nothing."""
-    return {"view": "unresolved", "batch_id": run["id"], "summary": True}
+def _run_query(read: _Read, batch: str) -> dict | None:
+    """The batch summary reports this run's probe outcomes, also when it found nothing.
+
+    A run stored under higher limits can exceed the summary's own ceilings. Then there is no query.
+    """
+    limits = read.policy.limits
+    fits, = next(read.rows(
+        "SELECT COUNT(*)<=:rows AND NOT EXISTS (SELECT 1 FROM applications WHERE batch_id=:batch "
+        "AND length(CAST(result_json AS BLOB))>:bytes) FROM observations WHERE batch_id=:batch AND entity_id IS NULL",
+        {"batch": batch, "rows": limits.observations, "bytes": limits.output_bytes}))
+    return {"view": "unresolved", "batch_id": batch, "summary": True} if fits else None
 
 
 def _collection(read: _Read) -> dict:
@@ -384,7 +434,7 @@ def _collection(read: _Read) -> dict:
             "latest_run": {"batch_id": run["id"], "applied": bool(run["applied"]),
                            **{key: run[key] for key in ("started_at", "ended_at", "completion")}} if run else None,
             "shortfalls": shortfalls[:read.limit], "omitted_shortfall_count": max(0, len(shortfalls) - read.limit),
-            "evidence_query": _run_query(run) if run else {"view": "status"}})
+            "evidence_query": _run_query(read, run["id"]) if run else {"view": "status"}})
     findings = []
     for name, items in entries.items():
         examples, count = read.page(items)
@@ -412,7 +462,8 @@ def _other_profiles(read: _Read) -> dict:
                        "addresses are never checked.",
             "examples": [{**{key: row[key] for key in ("collector", "scope_name", "scope_value", "completion",
                                                        "ended_at")},
-                          "batch_id": row["id"], "applied": bool(row["applied"]), "evidence_query": _run_query(row)}
+                          "batch_id": row["id"], "applied": bool(row["applied"]),
+                          "evidence_query": _run_query(read, row["id"])}
                          for row in rows],
             "omitted_count": count - len(rows)}
 
