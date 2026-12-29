@@ -513,7 +513,8 @@ class HealthTests(AtlasFixture):
                     answer = self.read(item["evidence_query"], policy=policy)
                     if item["subject"]["kind"] in explainable:
                         self.assertEqual(item["evidence_query"], explained)
-                        self.assertEqual(len(answer["identification"]["candidates"]), 2)
+                        self.assertIn("identification", answer)
+                        self.assertEqual(len(answer["evidence"][0]["candidate_device_ids"]), 2)
                         continue
                     self.assertIn("bounds", self.read(explained, policy=policy)["error"])
                     records = item["observation_count"]
