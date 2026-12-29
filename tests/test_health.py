@@ -427,7 +427,8 @@ class HealthTests(AtlasFixture):
                          ({"kind": "host", "value": "lab"}, 2, []))
         self.assertIn("host it ran on", host["reason"])
         original, = self.read(host["evidence_query"])["evidence"]
-        self.assertEqual((original["id"], original["identity_state"]), (host["evidence"]["id"], "reconciled_unresolved"))
+        self.assertEqual((original["id"], original["identity_state"]),
+                         (host["evidence"]["id"], "reconciled_unresolved"))
 
         # More private interfaces and a repeated run are more records of the one unresolved host.
         self.passive(19, [*run, ("eth1", MAC_B, IP_B), ("tun1", "02:00:5e:00:00:02", IP_CACHED)])

@@ -679,9 +679,10 @@ it does not judge their coverage.
 Limits:
 
 - `limit` (default 5) sets the examples per finding and the records inside each example,
-  except that `supporting_records` has at least two entries. `offset` pages the examples of every finding together; continue while `has_more` is
-  true. Counts always cover everything. Pages are separate reads, so repeat from offset 0
-  if evidence was saved in between.
+  except that `supporting_records` has at least two entries. `offset` pages the examples
+  of every finding together; continue while `has_more` is true. Counts always cover
+  everything. Pages are separate reads, so repeat from offset 0 if evidence was saved in
+  between.
 - Findings can overlap. A misassigned alias also leaves its inspected host unresolved. Do
   not add counts together.
 - Many unresolved entries are normal. An address without a MAC, or a phone with a private
