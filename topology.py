@@ -22,6 +22,11 @@ NEIGHBOR_KEYS = {"dst", "lladdr", "dev", "state"}
 
 ASSERTED_RELATION = ("EXISTS (SELECT 1 FROM observations asserted WHERE asserted.entity_id=r.id "
                      "AND asserted.subject_kind='relationship' AND asserted.evidence_kind!='configured_route')")
+# Only the latest inspection of an alias, within the freshness window, can support a route.
+CURRENT_BATCH = """(b.started_at<=? AND b.ended_at>=? AND
+      b.id=(SELECT id FROM batches latest WHERE latest.collector='ssh'
+            AND latest.policy_context=b.policy_context AND latest.scope_value=b.scope_value
+            ORDER BY latest.ended_at DESC,latest.rowid DESC LIMIT 1))"""
 
 
 def validate_record(kind: str, value: dict, maximum: int) -> None:
@@ -366,15 +371,39 @@ def relation_supported(snapshot: TopologySnapshot, relation) -> bool:
     if store.connection.execute("SELECT 1 FROM observations WHERE entity_id=? AND subject_kind='relationship' "
                                 "AND evidence_kind!='configured_route' LIMIT 1", (relation["id"],)).fetchone():
         return True
+    return route_supported(snapshot, relation, fact)
+
+
+def route_supported(snapshot: TopologySnapshot, relation, fact) -> bool:
+    """Whether an original member of this collected route evidence still supports the exact endpoints."""
     batch = snapshot.batch(fact["batch_id"])
     for member in json.loads(fact["value_json"])["route_evidence_ids"]:
-        store.check_deadline()
+        snapshot.store.check_deadline()
         if member not in batch.routes:
             raise ValueError("relationship lacks route evidence")
         resolved = snapshot.resolve(batch.routes[member][0])
         if resolved["reason"] == "supported" and _endpoints(resolved) == _endpoints(relation):
             return True
     return False
+
+
+def route_support_withdrawn(snapshot: TopologySnapshot, relation) -> bool:
+    """Whether collected routes once gave these exact endpoints and no current route still does.
+
+    Each inspection records its own link, so look at every link with these endpoints.
+    Read the collected evidence itself: selection drops it when stronger evidence exists.
+    """
+    collected = ("FROM relations r JOIN observations o ON o.id=r.observation_id JOIN batches b ON b.id=o.batch_id "
+                 "WHERE o.evidence_kind='configured_route' AND "
+                 + " AND ".join(f"r.{key} IS ?" for key in ENDPOINT_KEYS))
+    endpoints = _endpoints(relation)
+    if snapshot.store.connection.execute("SELECT 1 " + collected + " AND o.observed_at<=? LIMIT 1",
+                                         (*endpoints, snapshot.current)).fetchone() is None:
+        return False
+    # The record's own time is one member's. Each member's time is checked on its original.
+    rows = _rows(snapshot.store, "SELECT o.* " + collected + " AND " + CURRENT_BATCH,
+                 (*endpoints, snapshot.current, snapshot.cutoff))
+    return not any(route_supported(snapshot, relation, row) for row in rows)
 
 
 def relation_condition(snapshot: TopologySnapshot, device: str | None = None) -> tuple[str, list]:
@@ -396,13 +425,9 @@ def _candidate_relations(snapshot: TopologySnapshot) -> list:
     # before selection. Failed/empty/latest attempts still supersede old routes.
     # A representative member's time cannot suppress a healthy sibling member;
     # current support/age is checked on each original, not on the group receipt.
-    where = """b.started_at<=? AND b.ended_at>=? AND
-      b.id=(SELECT id FROM batches latest WHERE latest.collector='ssh'
-            AND latest.policy_context=b.policy_context AND latest.scope_value=b.scope_value
-            ORDER BY latest.ended_at DESC,latest.rowid DESC LIMIT 1)"""
     # Assertions bypass collector eligibility in relation_condition. They must
     # not consume its route-evidence bound, even when attached to an old edge.
-    where = "o.evidence_kind='configured_route' AND NOT " + ASSERTED_RELATION + " AND (" + where + ")"
+    where = "o.evidence_kind='configured_route' AND NOT " + ASSERTED_RELATION + " AND " + CURRENT_BATCH
     bindings = [snapshot.current, snapshot.cutoff]
     if snapshot.device is not None:
         where += " AND (r.source_device=? OR r.target_device=?)"

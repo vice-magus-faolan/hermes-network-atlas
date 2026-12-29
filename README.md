@@ -196,7 +196,9 @@ matching local policy (the quick start enables only passive discovery).
 
 - `network_query` — read stored inventory, status and guidance, or history; never discover.
   Example: `{"limit":10,"offset":0}`. For [what changed](docs/operator-guide.md#what-changed-since-last-week)
-  across the network: `{"view":"changes","since":"2026-10-02T12:00:00Z"}`.
+  across the network: `{"view":"changes","since":"2026-10-02T12:00:00Z"}`. For
+  [what connects to a device and depends on it](docs/operator-guide.md#what-connects-to-a-device-and-what-depends-on-it):
+  `{"view":"connections","device_id":"DEVICE_ID"}`.
 - `network_map` — render stored relations; export is an optional file write.
   Example: `{"format":"markdown","export":false}`.
 - `network_discover` — store a bounded LAN observation batch without applying it.

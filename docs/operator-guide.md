@@ -732,12 +732,13 @@ hermes -p PROFILE network-atlas query --query-json '{"view":"unresolved","eviden
    or its access list.
 
    No answer suggests a collection: `discover` takes only a network name, which may have
-   a different CIDR by then. Evidence with a universal MAC could add address support, but
-   only to an unresolved network observation that has an address and no MAC:
-   `batch.scope_kind` is `network`, `subject_anchor.kind` is `unresolved` and its own
-   `address` is not null. That excludes SSH evidence, private MACs, and the name or state
-   of a local interface without a MAC, even if another row has its address; leave those
-   names and states unresolved. Before collecting any:
+   a different CIDR by then. The steps below are only for an unresolved network
+   observation that has an address and no MAC: `batch.scope_kind` is `network`,
+   `subject_anchor.kind` is `unresolved` and its own `address` is not null. Evidence with
+   a universal MAC could add address support to it. The steps do not cover SSH evidence,
+   private MACs, or the name or state of a local interface without a MAC, even if another
+   row has its address; leave those names and states unresolved. Before collecting any
+   such evidence:
    - Check that `batch.local_policy_context` is `true`. If it is `false`, evidence
      collected under your current profile cannot add that support, even with the same
      network name and CIDR. Seeing a shared observation grants no authority. Leave it
@@ -769,6 +770,86 @@ or post-send UDP kernel-reported rejection. Read `protocol`, `probe_method` and
 authenticated service identity. Local UDP send success and silence do not qualify.
 `no_response`, `unavailable` and `not_started` are not offline verdicts. Rows carry
 no device identity or SSH access; see [endpoint history](endpoint-checks.md#read-historical-evidence).
+
+### What connects to a device, and what depends on it
+
+Before you unplug, move or replace a device, read what is recorded about its direct
+links. First find its ID. Names and hostnames can repeat, so look at every match:
+
+```sh
+hermes -p PROFILE network-atlas query --query-json '{"name":"nas"}'
+hermes -p PROFILE network-atlas query --query-json '{"view":"connections","device_id":"DEVICE_ID","limit":20}'
+```
+
+The view accepts only `device_id`, `limit` and `offset`. It never chooses a device by
+name. It reads stored records only; it collects and changes nothing. Shortened synthetic
+output for a storage server with one virtual machine and a gateway:
+
+```json
+{"summary": {"connection_count": 2, "incoming_count": 1, "outgoing_count": 1, "withdrawn_connection_count": 0,
+   "dependent_device_counts": {"hosting": 1, "configured_routing": 0},
+   "depends_on_device_counts": {"hosting": 0, "configured_routing": 1}},
+ "connections": [
+   {"relationship_type": "hosted_on", "direction": "incoming", "basis": "operator_assertion",
+    "dependency": {"scope": "hosting", "direction": "peer_depends_on_device"},
+    "peer": {"device_id": "GUEST_ID", "label_shared": false},
+    "interface": null, "peer_interface": null, "uncertainty": ["interface_not_recorded"]},
+   {"relationship_type": "routes_via", "direction": "outgoing", "basis": "inference",
+    "dependency": {"scope": "configured_routing", "direction": "device_depends_on_peer"},
+    "peer": {"device_id": "GATEWAY_ID", "label_shared": false},
+    "interface": {"interface_id": "INTERFACE_ID", "addresses": [{"address": "192.0.2.10"}]},
+    "peer_interface": {"interface_id": "GATEWAY_INTERFACE_ID", "addresses": [{"address": "192.0.2.1"}]},
+    "uncertainty": ["inferred"]}]}
+```
+
+1. Read `connections` with `peer_depends_on_device` first; they are listed first.
+   `incoming` means the peer is the recorded source of the link, `outgoing` that the
+   selected device is.
+2. Check `basis` and `evidence`. `operator_assertion` is what someone recorded,
+   `inference` is a model's explained guess or a next hop Atlas derived from collected
+   routes, and `direct_observation` is qualified direct evidence of the link itself.
+   Atlas's own collectors never produce that last one.
+3. Check every code in `uncertainty`; `meanings` explains those that occur.
+4. `interface` and `peer_interface` give the recorded interfaces with their current
+   addresses. `null` means the link does not say which interface it uses. Atlas does not
+   guess one from an address.
+5. `interfaces` lists the device's own interfaces, including those without a link.
+
+Only two relationship types establish a dependency, and in both the source depends on
+the target:
+
+| `scope` | From | Meaning |
+| --- | --- | --- |
+| `hosting` | `hosted_on` | The dependent is recorded as running on the other device. |
+| `configured_routing` | `routes_via` | The dependent's recorded routing uses the other device as next hop. Another path may exist. |
+
+A `routes_via` link is logical, not a cable. `physical`, `virtual`, `parent`,
+`bridge_member` and `unknown` links have `dependency: null`: Atlas defines no dependency
+direction for them. A shared subnet, a reply or a successful check never adds a link or a
+dependency.
+
+Limits:
+
+- An empty answer means that nothing is recorded, not that nothing is connected or
+  affected. Links are direct only. To follow a chain, query the peer's `device_id`.
+- `withdrawn_connection_count` counts distinct links that inspections once supported and
+  the current evidence does not. They are not listed as connections. Follow
+  `history_query` for their evidence and `view=topology` for the reasons.
+- Assertions are never withdrawn. A virtual machine that moved keeps its old
+  `hosted_on` link, shown as `several_hosts_recorded`; query that device to see all its
+  hosts.
+- `route_support_withdrawn` marks a link that collected routes once supported and no
+  longer do, whatever its `basis`. It compares the recorded endpoints, including
+  interfaces, across inspections. `currently_supported` on a cited route record covers
+  only that one inspection, so it can be `false` while a newer one supports the link.
+- `label_shared` compares current names and hostnames exactly, including case.
+- `limit` and `offset` page `connections` and `interfaces` together; continue while
+  `has_more` is true. `summary` always covers the whole device. Pages are separate reads,
+  so repeat from offset 0 if evidence was saved in between.
+- More links than `limits.observations`, more current addresses on one interface than
+  `limits.result_count`, a response over `limits.output_bytes` or an exceeded deadline
+  refuses instead of leaving something out. A smaller `limit` helps with the byte limit.
+- Profiles sharing the store see the same links. That grants no collection or SSH access.
 
 ### Explain logical next hops
 

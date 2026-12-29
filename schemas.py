@@ -14,13 +14,15 @@ QUERY_SCHEMA = {
                     "add evidence_id to ask which device one observation could belong to. "
                     "Use view=changes with since for what changed across the network in a time window; its "
                     "not_observed entries and coverage gaps never mean offline or deleted. "
+                    "Use view=connections with device_id for what connects to one device, on which interfaces and "
+                    "addresses, and what depends on it; if a name matches several devices, ask which one. "
                     "After inspect/discover, reconcile the returned batch_id before querying device IDs. "
                     "Historical evidence establishes neither current reachability nor access. Never collects."),
     "parameters": {
         "type": "object", "additionalProperties": False,
         "properties": {
             "view": {"type": "string", "enum": ["devices", "status", "history", "unresolved", "endpoints", "topology",
-                                                "changes"]},
+                                                "changes", "connections"]},
             "since": {"type": "string", "maxLength": 64, "description": (
                 "Changes view only, required: RFC3339 window start with timezone, e.g. 2026-01-02T00:00:00Z. "
                 "Evidence observed at or before it is the baseline.")},
