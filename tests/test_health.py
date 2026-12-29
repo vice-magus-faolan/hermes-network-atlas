@@ -496,7 +496,8 @@ class HealthTests(AtlasFixture):
 
     def test_unresolved_example_opens_its_run_when_its_candidates_exceed_the_limit(self):
         _, inspected, pinged = self.crowded()
-        for count in (1, 2):
+        # At 2 both candidates fit, but the host's explanation also needs the three hostname records of one.
+        for count, explainable in ((1, set()), (2, {"address"}), (3, {"address", "host"})):
             policy = self.limited(result_count=count)
             examples = []
             for offset in range(2):
@@ -510,7 +511,7 @@ class HealthTests(AtlasFixture):
                     self.assertEqual((len(item["candidate_device_ids"]), item["omitted_candidate_count"]), (1, 1))
                     explained = {"view": "unresolved", "evidence_id": item["evidence"]["id"]}
                     answer = self.read(item["evidence_query"], policy=policy)
-                    if count == 2:
+                    if item["subject"]["kind"] in explainable:
                         self.assertEqual(item["evidence_query"], explained)
                         self.assertEqual(len(answer["identification"]["candidates"]), 2)
                         continue
