@@ -24,7 +24,7 @@ storage = importlib.import_module("atlas_test_plugin.storage")
 tools = importlib.import_module("atlas_test_plugin.tools")
 
 MAC_A, MAC_B, MAC_C, MAC_D = (f"00:11:22:33:44:{suffix}" for suffix in ("0a", "0b", "0c", "0d"))
-PRIVATE_MAC, ZERO_MAC = "02:00:5e:00:00:01", "00:00:00:00:00:00"
+PRIVATE_MAC, OTHER_PRIVATE_MAC, ZERO_MAC = "02:00:5e:00:00:01", "02:00:5e:00:00:02", "00:00:00:00:00:00"
 IP_A, IP_B, IP_C, IP_D = (f"192.0.2.{host}" for host in (10, 20, 30, 40))
 IP_ONLY, IP_CACHED, IP_PHONE = (f"192.0.2.{host}" for host in (50, 60, 70))
 SHARED = ("stale_devices", "address_conflicts", "field_conflicts", "mac_conflicts", "ssh_alias_conflicts",
@@ -108,9 +108,19 @@ class HealthTests(AtlasFixture):
             number, "ssh_address", "ssh_response", ("exact_target", "lab-router"), found),),
             policy=policy, scope="lab-router", **options)
 
-    def owner(self, mac):
-        return self.store.connection.execute(
-            "SELECT device_id FROM interfaces WHERE mac_address=?", (mac,)).fetchone()[0]
+    def owner(self, mac, policy=None):
+        with storage.Store(policy or self.policy) as store:
+            return store.connection.execute(
+                "SELECT device_id FROM interfaces WHERE mac_address=?", (mac,)).fetchone()[0]
+
+    def conflicting(self, batch, policy=None):
+        """Every (MAC, device) that the saved application of one run names as a conflict."""
+        with storage.Store(policy or self.policy) as store:
+            return {tuple(row) for row in store.connection.execute(
+                "SELECT json_extract(o.subject_anchor,'$.value'),c.value FROM applications p "
+                "JOIN json_each(p.result_json,'$.conflicting') e "
+                "JOIN json_each(e.value,'$.candidate_device_ids') c "
+                "JOIN observations o ON o.id=json_extract(e.value,'$.evidence_id') WHERE p.batch_id=?", (batch,))}
 
     def hostname(self, device, value, source, number):
         return core.record_direct_fact(self.store, "device", device, "hostname", value, source, "ssh_response",
@@ -559,6 +569,77 @@ class HealthTests(AtlasFixture):
         (host,), ordinary = self.unidentified(policy)
         self.assertEqual((host["subject"]["kind"], len(host["candidate_device_ids"]), host["observation_count"],
                           ordinary), ("host", 1, 2, 0))
+
+    def explained(self, item, policy=None):
+        """Follow an example's query to its one record and return the record's MAC and run."""
+        original, = self.read(item["evidence_query"], policy=policy)["evidence"]
+        self.assertEqual(original["id"], item["evidence"]["id"])
+        return original["subject_anchor"]["value"], original["batch"]["id"]
+
+    def test_later_run_that_conflicts_with_itself_identifies_no_earlier_host(self):
+        other = core.create_device(self.store, "Phone", now=day(12))["device_id"]
+        core.add_interface(self.store, other, "wlan0", OTHER_PRIVATE_MAC, now=day(12))
+        first = self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)])
+        later = self.passive(16, [("eth0", MAC_A, IP_A), ("wlan1", OTHER_PRIVATE_MAC, IP_B)])
+        self.assertNotEqual(self.owner(MAC_A), other)
+        self.assertEqual((self.conflicting(first), self.conflicting(later)), (set(), {(OTHER_PRIVATE_MAC, other)}))
+        examples, ordinary = self.unidentified()
+        found = {item["subject"]["kind"]: item for item in examples}
+        self.assertEqual((len(examples), set(found), ordinary), (2, {"host", "mac"}, 0))
+        self.assertEqual((found["host"]["subject"]["value"], found["host"]["observation_count"],
+                          found["host"]["candidate_device_ids"]), ("lab", 2, []))
+        self.assertEqual((found["mac"]["subject"]["value"], found["mac"]["observation_count"],
+                          found["mac"]["candidate_device_ids"]), (OTHER_PRIVATE_MAC, 2, [other]))
+        self.assertEqual(self.explained(found["host"]), (PRIVATE_MAC, first))
+        self.assertEqual(self.explained(found["mac"]), (OTHER_PRIVATE_MAC, later))
+
+    def test_replaced_record_of_the_earlier_run_still_counts_against_a_later_host(self):
+        self.ping(13, [(MAC_B, IP_PHONE)])
+        first = self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE), ("wlan1", OTHER_PRIVATE_MAC, IP_C)])
+        self.assertEqual(self.conflicting(first), {(PRIVATE_MAC, self.owner(MAC_B))})
+        (host,), ordinary = self.unidentified()
+        self.assertEqual((host["subject"]["kind"], host["observation_count"], ordinary), ("host", 4, 0))
+        # The newer sighting replaces both records of the MAC, one of which named the other device.
+        later = self.passive(16, [("eth0", MAC_A, IP_A), ("wlan0", PRIVATE_MAC, IP_D)])
+        self.assertEqual(self.conflicting(later), set())
+        (host,), ordinary = self.unidentified()
+        self.assertEqual((host["subject"], host["observation_count"], host["candidate_device_ids"], ordinary),
+                         ({"kind": "host", "value": "lab"}, 2, [], 1))
+        self.assertEqual(self.explained(host), (OTHER_PRIVATE_MAC, first))
+
+    def test_replaced_record_of_a_later_run_still_counts_against_its_host(self):
+        # With and without its own stable interface, the middle run could be the other device's.
+        for name, stable in (("attached", [("eth0", MAC_A, IP_A)]), ("unattached", [])):
+            with self.subTest(middle=name):
+                policy = self.separate(name)
+                self.ping(13, [(MAC_B, IP_PHONE)], policy=policy)
+                first = self.passive(14, [("wlan0", PRIVATE_MAC, IP_C)], policy=policy)
+                middle = self.passive(16, [*stable, ("wlan1", OTHER_PRIVATE_MAC, IP_PHONE)], policy=policy)
+                last = self.passive(18, [("eth0", MAC_A, IP_A), ("wlan1", OTHER_PRIVATE_MAC, IP_D)], policy=policy)
+                self.assertEqual([self.conflicting(batch, policy) for batch in (first, middle, last)],
+                                 [set(), {(OTHER_PRIVATE_MAC, self.owner(MAC_B, policy))}, set()])
+                (host,), ordinary = self.unidentified(policy)
+                self.assertEqual((host["subject"]["kind"], host["observation_count"], ordinary), ("host", 2, 1))
+                self.assertEqual(self.explained(host, policy), (PRIVATE_MAC, first))
+
+    def test_neutral_records_and_neighbors_do_not_contradict_a_later_host(self):
+        other = core.create_device(self.store, "Phone", now=day(12))["device_id"]
+        core.add_interface(self.store, other, "wlan0", OTHER_PRIVATE_MAC, now=day(12))
+        # Neighbors are other machines, whatever device they match.
+        neighbors = [(OTHER_PRIVATE_MAC, IP_B, "STALE"), (MAC_B, IP_C, "REACHABLE")]
+        self.passive(14, [("lo", ZERO_MAC, "127.0.0.1"), ("wlan0", PRIVATE_MAC, IP_PHONE)], neighbors)
+        later = self.passive(16, [
+            ("lo", ZERO_MAC, "127.0.0.1"), ("eth0", MAC_A, IP_A), ("tun0", "02:00:5e:00:00:03", IP_D),
+            # The only device that holds this address is the host itself.
+            ("wlan0", "02:00:5e:00:00:04", IP_A)], neighbors)
+        self.assertEqual(self.conflicting(later), {
+            (OTHER_PRIVATE_MAC, other), ("02:00:5e:00:00:04", self.owner(MAC_A))})
+        (neighbor,), ordinary = self.unidentified()
+        self.assertEqual((neighbor["subject"], neighbor["candidate_device_ids"], neighbor["directly_observed"]),
+                         ({"kind": "mac", "value": OTHER_PRIVATE_MAC}, [other], False))
+        self.assertEqual(self.explained(neighbor), (OTHER_PRIVATE_MAC, later))
+        # Loopback, the old private MAC and two new ones.
+        self.assertEqual(ordinary, 4)
 
     def test_later_run_does_not_hide_an_earlier_run_of_several_devices(self):
         self.ping(12, [(MAC_A, IP_A), (MAC_B, IP_B)])
