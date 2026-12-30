@@ -224,7 +224,8 @@ establish a dependency, of the source on the target. See
 
 `view=health` summarizes what needs attention, accepting only pagination. It applies the
 freshness, fact selection, assignment, alias and lineage rules of the other views, counts
-each current problem once, and gives bounded examples with a query for their records.
+each current problem once per finding, and gives bounded examples that cite their records,
+with a query for them unless the configured limits allow no answer.
 Shared history and this profile's collection coverage are separate sections. See
 [what needs attention](operator-guide.md#what-needs-attention).
 

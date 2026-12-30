@@ -14,7 +14,7 @@ from datetime import datetime
 import json
 
 from .batches import reconciliation_scopes
-from .errors import RequestError
+from .errors import BoundsError, RequestError
 from .facts import freshness, selected_facts
 from .identity import mac_address
 from .ssh_identity import AliasBoundError, mapped_alias
@@ -72,7 +72,7 @@ def _rows(store: Store, sql: str, bindings: tuple) -> list:
     maximum = store.policy.limits.result_count
     rows = store.connection.execute(sql + " LIMIT ?", (*bindings, maximum + 1)).fetchall()
     if len(rows) > maximum:
-        raise ValueError("identity candidates exceed configured detail bound")
+        raise BoundsError("identity candidates exceed configured detail bound")
     return rows
 
 
@@ -243,7 +243,7 @@ def _supports(store: Store, signals: Signals) -> dict[str, list]:
     for row in signals.hostname_devices:
         add(row["device_id"], "hostname", _evidence(store, row["observation_id"]))
     if len(found) > store.policy.limits.result_count:
-        raise ValueError("identity candidates exceed configured detail bound")
+        raise BoundsError("identity candidates exceed configured detail bound")
     return found
 
 

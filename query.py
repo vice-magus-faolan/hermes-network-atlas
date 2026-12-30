@@ -8,7 +8,7 @@ import re
 
 from .config import NAME_PATTERN, Policy, active_scope_allowed
 from .errors import RequestError
-from .facts import DEVICE_HISTORY, RELATION_TYPES, evidence, freshness, selected_facts, selection_cte
+from .facts import RELATION_TYPES, freshness, history_page, selected_facts, selection_cte
 from .storage import Store, timestamp, utc_now
 from .updates import DEVICE_TYPES, _text
 from .inspection_evidence import latest_inspection, most_recent_inspection
@@ -463,15 +463,6 @@ def summary(store: Store, now: datetime) -> dict:
             "guidance": inventory_guidance(store.policy, store, sum(counts.values()), now)}
 
 
-def _history(store: Store, params: dict) -> dict:
-    store.require("devices", params["device_id"])
-    rows = store.connection.execute(
-        "SELECT * FROM observations WHERE " + DEVICE_HISTORY + " ORDER BY observed_at,id LIMIT :count OFFSET :offset",
-        {"device": params["device_id"], "count": params["limit"] + 1, "offset": params["offset"]}).fetchall()
-    return {"observations": [evidence(row) for row in rows[:params["limit"]]],
-            "has_more": len(rows) > params["limit"], "limit": params["limit"], "offset": params["offset"]}
-
-
 def query(policy: Policy, params: object, *, now: datetime | None = None) -> dict:
     """Query an existing store using one read snapshot. A missing store is empty, not created."""
     args = validate_query(params, policy)
@@ -503,5 +494,5 @@ def query(policy: Policy, params: object, *, now: datetime | None = None) -> dic
         if args.get("view") == "status":
             return summary(store, clock)
         if args.get("view") == "history":
-            return _history(store, args)
+            return history_page(store, args)
         return _inventory(store, args, clock)

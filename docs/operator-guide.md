@@ -639,9 +639,15 @@ What an `evidence_query` opens depends on the finding:
   example says how many are not shown.
 - Collection findings: the summary of the latest run, or `view=status` when there is none.
 
-`evidence_query` is null when local limits reach no answer: the record is beyond
-`limits.page_offset`, or the run is larger than `limits.observations` or
-`limits.output_bytes`. The example still cites the record or run.
+Any `evidence_query`, also one inside `supporting_records`, is null when the configured
+limits allow no answer. Atlas runs each history, explanation and run summary query
+against the same stored records before offering it, so null means that this query would
+refuse: for example, the record is too far beyond `limits.page_offset`, the run has more
+records or candidates than `limits.observations`, or the answer or a saved receipt it
+needs is larger than `limits.output_bytes`. The example still cites the record or run;
+raise the limit to open it. Only `view=status`, offered for a scope without a run, is not
+checked first. Invalid stored evidence is not a limit: if a checked query meets it, the
+whole report returns an error.
 
 `shared_history` covers every record in the selected store, whichever profile
 collected it:
@@ -656,13 +662,20 @@ collected it:
 | `unresolved_identities` | MACs, addresses or inspected hosts that applied evidence could not tie to one device. |
 
 `collection` covers only this profile. It gives each LAN or SSH scope that current policy
-lets the profile collect one state, from the profile's own latest run:
+lets the profile collect one coverage state, from the profile's own latest run:
 
 | `finding` | States |
 | --- | --- |
 | `incomplete_coverage` | `partial` and `failed`: checks went wrong or timed out; `shortfalls` counts them. |
 | `unknown_coverage` | `never_collected`, `outdated` (older than `retention.stale_after_days`), `future_run` (check the clocks) and `coverage_not_recorded`. |
-| `unapplied_runs` | `awaiting_reconciliation`: the run is saved, but the findings above do not include its evidence yet. |
+| None | `awaiting_reconciliation` (nothing else limits the coverage), `current` and `current_except_excluded`. |
+
+`unapplied_runs` is counted separately from that state. It counts each of these scopes
+once if its latest run is saved but not reconciled, so the findings above do not include
+its evidence yet. A ping run with a timeout that was not reconciled is therefore in both
+`incomplete_coverage` and `unapplied_runs`, with the state `partial` in both. The
+`awaiting_reconciliation` number in `state_counts` can be lower than the `unapplied_runs`
+count.
 
 **None of these findings means that a device is offline.** Staleness is the age of a
 record. A timeout can mean that nothing answered, or that something blocked the check.
@@ -693,6 +706,13 @@ Limits:
   unique stable MAC on hosts that are themselves identified. They are not findings. If a
   run's own interfaces are recorded on several devices, its host is not identified: all
   its unresolved interface records count together as one unresolved host.
+- A run that attached none of its own interfaces to a device, such as a laptop on Wi-Fi
+  with a private MAC, also counts as one unresolved host. It stops counting when a run
+  collected later identifies the host. That run must be reconciled and come from the same
+  profile and the same network and CIDR, or SSH alias. All such later runs must name the
+  same single device, and nothing in the earlier run may match another device. Its
+  interfaces then count as ordinary host interfaces. This changes only the count: the
+  records stay stored and unlinked, and `view=unresolved` still shows their saved outcome.
 - The usual ping run is stored as `partial`, because network and broadcast addresses are
   never checked. If nothing else is missing, its state is `current_except_excluded`,
   which is not a finding.

@@ -17,8 +17,11 @@ QUERY_SCHEMA = {
                     "Use view=connections with device_id for what connects to one device, on which interfaces and "
                     "addresses, and what depends on it; if a name matches several devices, ask which one. "
                     "Use view=health for what needs attention in the inventory and why: stale records, conflicts, "
-                    "unresolved identity and this profile's collection coverage, each with an evidence_query to "
-                    "follow. None of these means offline or permits an action. "
+                    "unresolved identity, this profile's collection coverage and its unapplied latest runs; one run "
+                    "can count in both of the last two. Follow an example's evidence_query, or for a conflict the one "
+                    "in each supporting_records entry. A null evidence_query means that configured limits allow no "
+                    "answer; the example still cites its record or run. "
+                    "None of these findings means offline or permits an action. "
                     "After inspect/discover, reconcile the returned batch_id before querying device IDs. "
                     "Historical evidence establishes neither current reachability nor access. Never collects."),
     "parameters": {

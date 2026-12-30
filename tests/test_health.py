@@ -7,6 +7,7 @@ from datetime import timedelta
 import importlib
 import json
 import random
+import sqlite3
 from unittest.mock import patch
 
 from helpers import load_package
@@ -16,6 +17,7 @@ load_package()
 batches = importlib.import_module("atlas_test_plugin.batches")
 config = importlib.import_module("atlas_test_plugin.config")
 core = importlib.import_module("atlas_test_plugin.core")
+health = importlib.import_module("atlas_test_plugin.health")
 query = importlib.import_module("atlas_test_plugin.query")
 reconcile = importlib.import_module("atlas_test_plugin.reconcile")
 storage = importlib.import_module("atlas_test_plugin.storage")
@@ -89,7 +91,7 @@ class HealthTests(AtlasFixture):
             found += [self.sighting(number, mac, address), batches.Observation(
                 "interface", batches.Anchor("mac", mac), "name", name, stamp(number))]
         cached = [self.sighting(number, *neighbor) for neighbor in neighbors]
-        coverage = ("local_host", "192.0.2.0/24")
+        coverage = ("local_host", (options.get("policy") or self.policy).networks[0].cidr)
         return self.save("local_passive", number, (
             self.probe(number, "ip_addr", "local_interface", coverage, found),
             self.probe(number, "ip_neigh", "cached_neighbor", coverage, cached)), **options)
@@ -334,6 +336,44 @@ class HealthTests(AtlasFixture):
         self.assertEqual((self.states(result), result["collection"]["recorded_scopes_without_current_grant_count"]),
                          ({"never_collected": 1}, 1))
 
+    def test_unapplied_latest_run_is_counted_once_beside_its_coverage_state(self):
+        late = (self.probe(19, "ping_0", "ping_response", ("none", ""), (), "timeout", "deadline_exceeded"),)
+        cases = (
+            ("partial", "incomplete_coverage", lambda **options: self.ping(
+                19, [(None, IP_ONLY)], failures=[("timeout", "deadline_exceeded")], **options)),
+            ("failed", "incomplete_coverage", lambda **options: self.save("ping", 19, late, **options)),
+            ("outdated", "unknown_coverage", lambda **options: self.ping(1, **options)),
+            ("awaiting_reconciliation", None, lambda **options: self.ping(19, **options)))
+        for state, finding, collect in cases:
+            with self.subTest(state=state):
+                policy = self.separate(state)
+                policy = replace(policy, networks=(replace(policy.networks[0], passive=False),), ssh_enabled=False)
+                # Neither an older unapplied run nor another profile's run is this scope's latest run.
+                self.ping(0, policy=policy, apply=False)
+                self.ping(19.5, policy=replace(policy, home=policy.home / "other-profile"), apply=False)
+                batch = collect(policy=policy, apply=False)
+                result = self.health(policy=policy)
+                coverage = {finding: 1} if finding else {}
+                self.assertEqual(self.problems(result), {**coverage, "unapplied_runs": 1})
+                self.assertEqual(result["needs_attention"], [*coverage, "unapplied_runs"])
+                self.assertEqual((self.states(result), result["collection"]["scope_count"]), ({state: 1}, 1))
+                found = self.findings(result)
+                unapplied, = found["unapplied_runs"]["examples"]
+                self.assertEqual((unapplied["state"], unapplied["latest_run"]["batch_id"],
+                                  unapplied["latest_run"]["applied"]), (state, batch, False))
+                self.assertIn("not been reconciled", unapplied["reason"])
+                self.assertEqual(self.read(unapplied["evidence_query"], policy=policy)["batch"]["id"], batch)
+                for example in found[finding]["examples"] if finding else ():
+                    self.assertNotIn("reconciled", example["reason"])
+                    self.assertEqual({**example, "reason": unapplied["reason"]}, unapplied)
+                self.assertEqual(result["shared_history"]["other_profile_runs"]["count"], 1)
+
+                self.apply(batch, 19.5, policy)
+                result = self.health(policy=policy)
+                self.assertEqual({name: count for name, count in self.problems(result).items() if name in LOCAL},
+                                 coverage)
+                self.assertEqual(self.states(result), {state if finding else "current": 1})
+
     def test_other_profiles_history_is_shared_but_is_no_local_coverage_or_authority(self):
         other = replace(self.policy, home=self.home / "other-profile")
         self.ping(19, [(None, IP_ONLY)], failures=[("timeout", "deadline_exceeded")], policy=other)
@@ -435,6 +475,97 @@ class HealthTests(AtlasFixture):
         found = self.findings(self.health())["unresolved_identities"]
         self.assertEqual((found["count"], found["examples"][0]["observation_count"],
                           found["breakdown"]["ordinary_host_interface_count"]), (1, 4, 0))
+
+    def separate(self, name):
+        """A policy with the same grants but its own profile and store."""
+        return config.validate_policy(self.raw, self.home / name)
+
+    def unidentified(self, policy=None):
+        """The unresolved examples and the number of ordinary host interfaces."""
+        found = self.findings(self.health(policy=policy, limit=100))["unresolved_identities"]
+        return found["examples"], found["breakdown"]["ordinary_host_interface_count"]
+
+    def test_later_run_that_identifies_the_host_explains_its_earlier_interfaces(self):
+        # A laptop on private Wi-Fi only. The cached neighbor is another machine.
+        first = self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)], [("neighbor_0", IP_CACHED, "STALE")])
+        host, neighbor = self.unidentified()[0]
+        self.assertEqual((host["subject"], host["observation_count"], neighbor["subject"]),
+                         ({"kind": "host", "value": "lab"}, 2, {"kind": "address", "value": IP_CACHED}))
+        # Now docked: a stable wired interface, and the private Wi-Fi MAC has changed.
+        docked = self.passive(16, [("eth0", MAC_A, IP_A), ("wlan0", "02:00:5e:00:00:02", IP_B)], apply=False)
+        self.assertEqual(self.unidentified()[0], [host, neighbor])
+        self.apply(docked, 16)
+        self.assertEqual(self.unidentified(), ([neighbor], 2))
+        # The records keep their own saved outcome. Health links nothing.
+        old = [item for item in self.read({"view": "unresolved", "batch_id": first})["evidence"]
+               if item["evidence_kind"] == "local_interface"]
+        self.assertEqual([(item["identity_state"], item["resolved_device_ids"], item["lineage"]) for item in old],
+                         [("reconciled_unresolved", [], None)] * 2)
+
+        # Undocked again. No later run says which host this is.
+        undocked = self.passive(18, [("wlan0", "02:00:5e:00:00:03", IP_D)])
+        examples, ordinary = self.unidentified()
+        host = next(item for item in examples if item["subject"]["kind"] == "host")
+        self.assertEqual((len(examples), host["observation_count"], host["evidence"]["batch_id"], ordinary),
+                         (2, 2, undocked, 2))
+
+    def test_backlog_reconciled_newest_first_still_identifies_the_earlier_host(self):
+        first = self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)], apply=False)
+        self.passive(16, [("eth0", MAC_A, IP_PHONE)])
+        # The later run's device holds the address, so it is the only candidate.
+        saved = self.apply(first, 17)["unresolved"]
+        self.assertEqual({tuple(entry["candidate_device_ids"]) for entry in saved}, {(), (self.owner(MAC_A),)})
+        self.assertEqual(self.unidentified(), ([], 1))
+
+    def test_only_compatible_proof_of_the_same_scope_identifies_an_earlier_host(self):
+        wired, second = ("eth0", MAC_A, IP_A), ("eth1", MAC_B, IP_B)
+
+        def recorded(policy):
+            with storage.Store(policy, writable=True) as store:
+                device = core.create_device(store, "Phone", now=day(15))["device_id"]
+                core.add_interface(store, device, "wlan0", PRIVATE_MAC, now=day(15))
+        cases = {
+            "control": lambda policy: self.passive(16, [wired], policy=policy),
+            "unapplied": lambda policy: self.passive(16, [wired], policy=policy, apply=False),
+            "earlier": lambda policy: self.passive(13, [wired], policy=policy),
+            "other profile": lambda policy: self.passive(
+                16, [wired], policy=replace(policy, home=policy.home / "other-profile")),
+            "other network": lambda policy: self.passive(
+                16, [wired], policy=replace(policy, networks=(replace(policy.networks[0], cidr="192.0.2.0/25"),))),
+            "several devices": lambda policy: (
+                self.ping(12, [(MAC_A, IP_A), (MAC_B, IP_B)], policy=policy),
+                self.passive(16, [wired, second], policy=policy)),
+            "later runs disagree": lambda policy: (
+                self.passive(16, [wired], policy=policy), self.passive(17, [second], policy=policy)),
+            "MAC recorded on another device": lambda policy: (
+                recorded(policy), self.passive(16, [wired], policy=policy))}
+        for name, later in cases.items():
+            with self.subTest(case=name):
+                policy = self.separate(name.replace(" ", "-"))
+                self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)], policy=policy)
+                later(policy)
+                examples, ordinary = self.unidentified(policy)
+                if name == "control":
+                    self.assertEqual((examples, ordinary), ([], 1))
+                    continue
+                host, = examples
+                self.assertEqual((host["subject"]["kind"], host["observation_count"], ordinary), ("host", 2, 0))
+
+        # Another device held the address when the run was applied, so the run could be that device's.
+        policy = self.separate("candidate")
+        self.ping(13, [(MAC_D, IP_PHONE)], policy=policy)
+        self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)], policy=policy)
+        self.passive(16, [wired], policy=policy)
+        (host,), ordinary = self.unidentified(policy)
+        self.assertEqual((host["subject"]["kind"], len(host["candidate_device_ids"]), host["observation_count"],
+                          ordinary), ("host", 1, 2, 0))
+
+    def test_later_run_does_not_hide_an_earlier_run_of_several_devices(self):
+        self.ping(12, [(MAC_A, IP_A), (MAC_B, IP_B)])
+        self.passive(14, [("eth0", MAC_A, IP_A), ("eth1", MAC_B, IP_B), ("tun0", PRIVATE_MAC, IP_PHONE)])
+        self.passive(16, [("eth0", MAC_A, IP_A)])
+        (host,), ordinary = self.unidentified()
+        self.assertEqual((host["subject"]["kind"], host["observation_count"], ordinary), ("host", 2, 0))
 
     def test_run_that_reports_only_addresses_still_identifies_its_host(self):
         for number, macs, expected in ((18, (MAC_A,), (0, 1)), (19, (MAC_A, MAC_B), (1, 0))):
@@ -555,6 +686,107 @@ class HealthTests(AtlasFixture):
         run = self.example("incomplete_coverage", self.limited(observations=1))
         self.assertEqual((run["evidence_query"], run["shortfalls"][0]["check_count"]), (None, 1))
 
+    def offered(self, result):
+        """Every (example, evidence_query) of a report, including the null ones."""
+        examples = [example for item in self.findings(result).values() for example in item["examples"]]
+        examples += result["shared_history"]["other_profile_runs"]["examples"]
+        return [(entry, entry["evidence_query"]) for example in examples
+                for entry in example.get("supporting_records", [example])]
+
+    def test_history_page_over_the_byte_limit_is_not_offered(self):
+        # Superseded, but still in the history. Escaped, it is larger than the whole response may be.
+        self.update("description", "\u00e9" * 4096, now=day(1))
+        self.update("description", "Short", now=day(2))
+        other = core.create_device(self.store, "Other", now=NOW)["device_id"]
+        for device in (self.device, other):
+            core.add_interface(self.store, device, "eth0", MAC_A, now=day(3))
+        cited = {item["device_id"]: item["evidence_id"] for item in self.example("mac_conflicts")["supporting_records"]}
+        for limits, reached in (({"output_bytes": 12000, "page_offset": 1}, False),
+                                ({"output_bytes": 12000}, True), ({"page_offset": 1}, True)):
+            with self.subTest(limits=limits):
+                policy = self.limited(**limits)
+                example = self.example("mac_conflicts", policy)
+                records = {item["device_id"]: item for item in example["supporting_records"]}
+                self.assertEqual({device: item["evidence_id"] for device, item in records.items()}, cited)
+                self.assertEqual({device: item["evidence_query"] is not None for device, item in records.items()},
+                                 {self.device: reached, other: True})
+                for device, item in records.items():
+                    if item["evidence_query"]:
+                        page = self.read(item["evidence_query"], policy=policy)
+                        self.assertEqual(page["observations"][-1]["id"], cited[device])
+        # The withheld page is exactly the one that refuses.
+        wide = records[self.device]["evidence_query"]
+        self.assertEqual(wide["offset"], 1)
+        refused = self.read(wide, policy=self.limited(output_bytes=12000, page_offset=1))
+        self.assertIn("bounds", refused["error"])
+
+    def test_run_summary_with_too_many_candidates_is_not_offered(self):
+        _, _, pinged = self.crowded()
+        summary = {"view": "unresolved", "batch_id": pinged, "summary": True}
+        for observations, reached in ((1, False), (2, True)):
+            with self.subTest(observations=observations):
+                policy = self.limited(result_count=1, observations=observations)
+                found = self.findings(self.health(policy=policy, limit=1, offset=0))
+                run, = found["incomplete_coverage"]["examples"]
+                self.assertEqual((run["latest_run"]["batch_id"], run["evidence_query"]),
+                                 (pinged, summary if reached else None))
+                # The run has one original record, but two devices hold its address.
+                self.assertEqual("error" in self.read(summary, policy=policy), not reached)
+                address = next(item for offset in range(2) for item in self.findings(
+                    self.health(policy=policy, offset=offset))["unresolved_identities"]["examples"]
+                    if item["subject"]["kind"] == "address")
+                self.assertEqual((address["evidence"]["batch_id"], address["omitted_candidate_count"]), (pinged, 1))
+                self.assertEqual(address["evidence_query"], {**summary, "address": IP_C} if reached else None)
+                self.assertEqual("error" in self.read({**summary, "address": IP_C}, policy=policy), not reached)
+
+    def test_run_summary_that_needs_an_oversized_later_receipt_is_not_offered(self):
+        pinged = self.ping(18, [(PRIVATE_MAC, IP_PHONE)], failures=[("timeout", "deadline_exceeded")])
+        summary = {"view": "unresolved", "batch_id": pinged, "summary": True}
+        tight = self.limited(output_bytes=12000)
+        self.assertEqual(self.findings(self.health(policy=tight, limit=1))["incomplete_coverage"]["examples"][0]
+                         ["evidence_query"], summary)
+        # The later sighting of the same MAC is saved in a receipt with many other entries.
+        self.passive(19, neighbors=[(PRIVATE_MAC, IP_PHONE, "STALE")] + [
+            (f"neighbor_{host}", f"192.0.2.{host}", "STALE") for host in range(100, 200)])
+        for policy, query_ in ((tight, None), (self.policy, summary)):
+            with self.subTest(output_bytes=policy.limits.output_bytes):
+                run, = self.findings(self.health(policy=policy, limit=1))["incomplete_coverage"]["examples"]
+                self.assertEqual((run["latest_run"]["batch_id"], run["evidence_query"]), (pinged, query_))
+                self.assertEqual("error" in self.read(summary, policy=policy), query_ is None)
+
+    def test_every_offered_query_answers_under_the_limits_of_its_report(self):
+        self.crowded()
+        self.update("description", "\u00e9" * 4096, now=day(1))
+        other = replace(self.policy, home=self.home / "other-profile")
+        self.ping(19, [(None, IP_C), (None, IP_ONLY)], policy=other)
+        self.passive(19, neighbors=[(PRIVATE_MAC, IP_PHONE, "STALE")], policy=other, apply=False)
+        outcomes = set()
+        for limits in ({}, {"output_bytes": 24000}, {"output_bytes": 24000, "page_offset": 0}, {"observations": 1},
+                       {"observations": 2, "result_count": 1},
+                       {"observations": 1, "result_count": 2, "page_offset": 2}):
+            with self.subTest(limits=limits):
+                policy = self.limited(**limits)
+                for example, params in self.offered(self.health(policy=policy, limit=1)):
+                    outcomes.add(params is not None)
+                    if params is not None:
+                        self.assertNotIn("error", self.read(params, policy=policy), (params, example))
+                    else:
+                        # Whatever the limits withhold, the record or run is still named.
+                        self.assertTrue(any(example.get(key) for key in (
+                            "evidence_id", "evidence", "batch_id", "latest_run", "last_sighting")), example)
+        self.assertEqual(outcomes, {True, False})
+
+    def test_only_an_exceeded_limit_withholds_a_query(self):
+        self.ping(19, failures=[("timeout", "deadline_exceeded")])
+        self.assertIsNotNone(self.example("incomplete_coverage")["evidence_query"])
+        errors = importlib.import_module("atlas_test_plugin.errors")
+        with patch.object(health, "read_evidence", side_effect=errors.BoundsError("synthetic")):
+            self.assertIsNone(self.example("incomplete_coverage")["evidence_query"])
+        for error in (ValueError("operation deadline during persistence"), ValueError("invalid stored application"),
+                      errors.StoreError("synthetic"), sqlite3.OperationalError("interrupted")):
+            with self.subTest(error=error), patch.object(health, "read_evidence", side_effect=error):
+                self.assertEqual(set(self.read({"view": "health"})), {"error", "applied"})
+
     def test_device_history_lists_every_kind_of_attached_record(self):
         anchor = batches.Anchor("alias", "lab-router", str(self.policy.home))
         route = {"dst": "default", "gateway": IP_B, "dev": "eth0", "type": "unicast", "table": "main", "metric": 0,
@@ -586,7 +818,7 @@ class HealthTests(AtlasFixture):
                 chance = random.Random(seed)
                 policy = config.validate_policy(self.raw, self.home / f"order{seed}")
                 other = replace(policy, home=self.home / f"order{seed}-other", database=policy.database)
-                saved = []
+                saved, identifying, collected = [], set(), {}
                 for number in range(1, 9):
                     reader = chance.choice((policy, policy, other))
                     pairs = {(chance.choice((MAC_A, PRIVATE_MAC, None)), chance.choice((IP_A, IP_B, IP_C)))
@@ -600,10 +832,14 @@ class HealthTests(AtlasFixture):
                             (mac or f"neighbor_{index}", address, "STALE")
                             for index, (mac, address) in enumerate(sorted(pairs, key=str))],
                             apply=False, policy=reader)
+                        if len(names) == 1:
+                            identifying.add(batch)
+                    collected[batch] = (reader is policy, number)
                     saved.append((batch, reader))
                 chance.shuffle(saved)
                 for batch, reader in saved[:-1]:
                     self.apply(batch, 10, reader)
+                hosts = [collected[batch] for batch, _ in saved[:-1] if batch in identifying]
                 expected, latest, replaced = set(), set(), set()
                 for item in self.read({"view": "unresolved"}, policy=policy)["evidence"]:
                     if item["identity_state"] not in UNRESOLVED_STATES:
@@ -614,6 +850,10 @@ class HealthTests(AtlasFixture):
                         continue
                     latest.add((item["batch"]["id"], anchor["value"]))
                     own = item["evidence_kind"] == "local_interface"
+                    context, number = collected[item["batch"]["id"]]
+                    if own and any(local == context and later > number for local, later in hosts):
+                        # A later run names the host, even if that run was applied first.
+                        continue
                     expected.add((item["batch"]["local_policy_context"], "host" if own else anchor["kind"],
                                   "lab" if own else anchor["value"] if anchor["kind"] == "mac"
                                   else item["address"]))

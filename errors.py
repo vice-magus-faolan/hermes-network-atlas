@@ -16,6 +16,10 @@ class UpgradeRequiredError(StoreError):
                   "stop all writers, then run hermes network-atlas upgrade-store --writers-stopped")
 
 
+class BoundsError(ValueError):
+    """A complete answer exceeds a configured limit; the stored evidence itself is not invalid."""
+
+
 class RequestError(ValueError):
     """A code-authored field/reason, never exception text or a caller's value.
 
