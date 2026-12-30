@@ -4,23 +4,25 @@
 Every rule is one that another view already applies: device freshness, canonical fact
 selection, current address assignments, alias anchors and unresolved lineage. Each query
 returns one row per counted unit, so counts are exact and only examples are paged.
-An advertised query must answer within the same limits, so conflicts point to single
-history records: device details refuse a device that has more records than one page.
+An offered query must answer within the same limits, so each one is run in this snapshot
+first. Conflicts point to single history records, because device details refuse a device
+that has more records than one page.
 Shared history and this profile's own collection status are never mixed.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
 import time
 
 from .batches import reconciliation_scopes
 from .config import Policy
-from .facts import DEVICE_HISTORY, evidence, freshness, selection_cte
+from .errors import BoundsError
+from .facts import DEVICE_HISTORY, evidence, freshness, history_page, selection_cte
 from .storage import Store, encode, response_json, timestamp
-from .unresolved import explains
+from .unresolved import read_evidence
 
 # finding: (counted unit, meaning)
 FINDINGS = {
@@ -43,8 +45,11 @@ FINDINGS = {
     "unknown_coverage": ("collection scopes of this profile", "No recent usable run says what is there now. This is "
                                                               "missing knowledge, not an empty network."),
     "unapplied_runs": ("collection scopes of this profile", "The latest run is saved but not reconciled, so the "
-                                                            "inventory does not include its evidence yet.")}
-# state: (finding, reason). The other states need no attention.
+                                                            "inventory does not include its evidence yet. The same "
+                                                            "run can also be listed for its coverage.")}
+UNAPPLIED = "The latest run has not been reconciled."
+# state: (coverage finding, reason). The other states limit no coverage. Whether the run
+# is applied is counted separately, because any recorded run can be unapplied.
 COVERAGE = {
     "never_collected": ("unknown_coverage", "This profile may collect here, but has no recorded run."),
     "future_run": ("unknown_coverage", "The latest run is dated after this read. Check the clocks."),
@@ -52,7 +57,7 @@ COVERAGE = {
     "partial": ("incomplete_coverage", "Some checks of the latest run did not succeed."),
     "outdated": ("unknown_coverage", "The latest run is older than retention.stale_after_days."),
     "coverage_not_recorded": ("unknown_coverage", "The latest run did not record which addresses it covered."),
-    "awaiting_reconciliation": ("unapplied_runs", "The latest run has not been reconciled."),
+    "awaiting_reconciliation": (None, ""),
     # Network, broadcast and other special addresses are never checked, so an
     # ordinary ping run is stored as partial even when nothing went wrong.
     "current_except_excluded": (None, ""),
@@ -74,17 +79,39 @@ _LATEST_RUNS = """SELECT r.*,EXISTS (SELECT 1 FROM applications p WHERE p.batch_
 # address instead keeps a repeated sighting one entry. A host's own loopback or
 # virtual interface is not an unidentified machine unless it matches another device.
 # A run whose own interfaces belong to several devices has no identified host.
+# A run with no attached interface at all takes the host of later applied runs of the same
+# profile and exact scope, if the host's own records in all these runs name no other device.
+# A record names the device it is attached to, or each device that it matched but could not be
+# tied to. Only an attached record proves a host. Replaced records still count as evidence
+# here, though not as findings. Later means collected later: a backlog is reconciled newest first.
 _UNRESOLVED = """WITH saved AS (
     SELECT json_extract(e.value,'$.evidence_id') AS evidence_id,
       MIN(COALESCE(json_extract(e.value,'$.candidate_device_ids'),'[]')) AS candidates
     FROM applications p,json_each(p.result_json,'$.unresolved') e GROUP BY 1),
-  hosts AS (
-    SELECT c.batch_id,MIN(COALESCE(i.device_id,c.entity_id)) AS host
+  named AS (
+    SELECT c.batch_id,COALESCE(i.device_id,c.entity_id) AS device_id,1 AS attached
     FROM observations c LEFT JOIN addresses a ON c.subject_kind='address' AND a.id=c.entity_id
       LEFT JOIN interfaces i ON i.id=COALESCE(a.interface_id,c.entity_id)
     WHERE c.batch_id IS NOT NULL AND c.entity_id IS NOT NULL AND c.subject_kind IN ('device','interface','address')
-      AND c.evidence_kind IN ('ssh_response','local_interface') GROUP BY c.batch_id
-    HAVING COUNT(DISTINCT COALESCE(i.device_id,c.entity_id))=1),
+      AND c.evidence_kind IN ('ssh_response','local_interface')
+    UNION ALL
+    SELECT o.batch_id,d.id,0 FROM saved s CROSS JOIN observations o ON o.id=s.evidence_id
+      CROSS JOIN devices d ON d.id IN (SELECT value FROM json_each(s.candidates) UNION ALL
+        SELECT device_id FROM interfaces WHERE mac_address=json_extract(o.subject_anchor,'$.value'))
+    WHERE o.evidence_kind IN ('ssh_response','local_interface')),
+  owners AS (
+    SELECT batch_id,MIN(device_id) AS first_named,MAX(device_id) AS last_named,
+      MIN(CASE WHEN attached THEN device_id END) AS lowest,MAX(CASE WHEN attached THEN device_id END) AS highest
+    FROM named GROUP BY batch_id),
+  runs AS (
+    SELECT b.id,w.lowest,w.highest,MIN(w.lowest) OVER onward AS later_owner,
+      MIN(w.first_named) OVER onward AS first_named,MAX(w.last_named) OVER onward AS last_named
+    FROM batches b LEFT JOIN owners w ON w.batch_id=b.id
+    WINDOW onward AS (PARTITION BY b.policy_context,b.collector,b.scope_name,b.scope_value
+      ORDER BY b.ended_at DESC,b.rowid DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)),
+  hosts AS (
+    SELECT id AS batch_id,CASE WHEN lowest=highest THEN lowest
+      WHEN lowest IS NULL AND first_named=last_named THEN later_owner END AS host FROM runs),
   originals AS (
     SELECT o.*,b.policy_context,b.scope_kind,b.scope_name,json_extract(o.subject_anchor,'$.kind') AS anchor_kind,
       MAX(o.observed_at) OVER (PARTITION BY b.policy_context,o.subject_kind,o.subject_anchor,
@@ -143,6 +170,7 @@ class _Read:
     now: datetime
     limit: int
     offset: int
+    checked: dict[str, bool] = field(default_factory=dict)
 
     @property
     def cutoff(self) -> str:
@@ -173,8 +201,29 @@ class _Read:
             {"device_id": row["device_id"], "evidence_id": row["id"], "evidence_query": self.record(row)}
             for row in kept]
 
+    def offer(self, query: dict) -> dict | None:
+        """The query if its exact answer fits every configured limit in this snapshot, else None.
+
+        It is run, not predicted: repeating another view's bounds here would let an offered
+        query refuse. Only an exceeded limit withholds it. Invalid stored evidence or an
+        expired deadline is an error of this report too, never a missing link.
+        """
+        if self.store is None:
+            return None
+        key = encode(query)
+        if key not in self.checked:
+            limits = self.policy.limits
+            params = {"limit": limits.result_count, "offset": 0, **query}
+            try:
+                response_json(history_page(self.store, params) if query["view"] == "history"
+                              else read_evidence(self.store, params, self.now), limits.output_bytes)
+                self.checked[key] = True
+            except BoundsError:
+                self.checked[key] = False
+        return query if self.checked[key] else None
+
     def record(self, row) -> dict | None:
-        """The history page that ends with this record of row's device, or None beyond the page limits."""
+        """The history page that ends with this record of row's device, or None beyond the limits."""
         if row["id"] is None:
             return None
         before, = next(self.rows(
@@ -183,8 +232,9 @@ class _Read:
             {"device": row["device_id"], "at": row["observed_at"], "id": row["id"]}))
         offset = min(before, self.policy.limits.page_offset)
         limit = before - offset + 1
-        return ({"view": "history", "device_id": row["device_id"], "limit": limit, "offset": offset}
-                if limit <= self.policy.limits.result_count else None)
+        if limit > self.policy.limits.result_count:
+            return None
+        return self.offer({"view": "history", "device_id": row["device_id"], "limit": limit, "offset": offset})
 
     def device(self, device: str) -> dict:
         """Name a device without choosing between conflicting labels."""
@@ -333,12 +383,10 @@ def _unresolved_reason(row, candidates: list) -> str:
 
 def _identity_query(read: _Read, original) -> dict | None:
     """Explain the record itself or, if that would refuse, open its run's summary, which only counts candidates."""
-    if read.store is not None and explains(read.store, original["id"], read.now):
-        return {"view": "unresolved", "evidence_id": original["id"]}
-    query = _run_query(read, original["batch_id"])
-    if query is not None and original["subject_kind"] == "address":
-        query["address"] = json.loads(original["value_json"])["address"]
-    return query
+    summary = _run_summary(original["batch_id"])
+    if original["subject_kind"] == "address":
+        summary["address"] = json.loads(original["value_json"])["address"]
+    return read.offer({"view": "unresolved", "evidence_id": original["id"]}) or read.offer(summary)
 
 
 def _unresolved(read: _Read) -> dict:
@@ -400,21 +448,25 @@ def _coverage_state(read: _Read, run, shortfalls: list[dict]) -> str:
     return "current" if run["completion"] == "complete" else "current_except_excluded"
 
 
-def _run_query(read: _Read, batch: str) -> dict | None:
-    """The batch summary reports this run's probe outcomes, also when it found nothing.
+def _run_summary(batch: str) -> dict:
+    """The batch summary reports this run's probe outcomes, also when it found nothing."""
+    return {"view": "unresolved", "batch_id": batch, "summary": True}
 
-    A run stored under higher limits can exceed the summary's own ceilings. Then there is no query.
-    """
-    limits = read.policy.limits
-    fits, = next(read.rows(
-        "SELECT COUNT(*)<=:rows AND NOT EXISTS (SELECT 1 FROM applications WHERE batch_id=:batch "
-        "AND length(CAST(result_json AS BLOB))>:bytes) FROM observations WHERE batch_id=:batch AND entity_id IS NULL",
-        {"batch": batch, "rows": limits.observations, "bytes": limits.output_bytes}))
-    return {"view": "unresolved", "batch_id": batch, "summary": True} if fits else None
+
+def _scope_example(read: _Read, scope: tuple, run, state: str, reason: str, shortfalls: list[dict]) -> dict:
+    return {**dict(zip(("collector", "scope_name", "scope_value"), scope, strict=True)),
+            "state": state, "reason": reason,
+            "latest_run": {"batch_id": run["id"], "applied": bool(run["applied"]),
+                           **{key: run[key] for key in ("started_at", "ended_at", "completion")}} if run else None,
+            "shortfalls": shortfalls[:read.limit], "omitted_shortfall_count": max(0, len(shortfalls) - read.limit),
+            "evidence_query": read.offer(_run_summary(run["id"])) if run else {"view": "status"}}
 
 
 def _collection(read: _Read) -> dict:
-    """Judge only scopes that this profile may collect now, from only its own runs."""
+    """Judge only scopes that this profile may collect now, from only its own runs.
+
+    Each scope has one coverage state. Its latest run is also counted once if it is unapplied.
+    """
     runs = {(row["collector"], row["scope_name"], row["scope_value"]): row
             for row in read.rows(_LATEST_RUNS, (read.context, 1))}
     scopes = sorted(reconciliation_scopes(read.policy))
@@ -426,19 +478,14 @@ def _collection(read: _Read) -> dict:
         state = _coverage_state(read, run, shortfalls)
         counts[state] += 1
         name, reason = COVERAGE[state]
-        if name is None:
-            continue
-        entries[name].append({
-            **dict(zip(("collector", "scope_name", "scope_value"), scope, strict=True)),
-            "state": state, "reason": reason,
-            "latest_run": {"batch_id": run["id"], "applied": bool(run["applied"]),
-                           **{key: run[key] for key in ("started_at", "ended_at", "completion")}} if run else None,
-            "shortfalls": shortfalls[:read.limit], "omitted_shortfall_count": max(0, len(shortfalls) - read.limit),
-            "evidence_query": _run_query(read, run["id"]) if run else {"view": "status"}})
+        if name is not None:
+            entries[name].append((scope, run, state, reason, shortfalls))
+        if run is not None and not run["applied"]:
+            entries["unapplied_runs"].append((scope, run, state, UNAPPLIED, shortfalls))
     findings = []
     for name, items in entries.items():
-        examples, count = read.page(items)
-        findings.append(_finding(name, count, examples))
+        rows, count = read.page(items)
+        findings.append(_finding(name, count, [_scope_example(read, *item) for item in rows]))
     return {"scope": "This profile only: the latest LAN or SSH run of each scope its current policy lets it collect.",
             "scope_count": len(scopes), "state_counts": counts,
             "recorded_scopes_without_current_grant_count": len(runs.keys() - set(scopes)),
@@ -463,7 +510,7 @@ def _other_profiles(read: _Read) -> dict:
             "examples": [{**{key: row[key] for key in ("collector", "scope_name", "scope_value", "completion",
                                                        "ended_at")},
                           "batch_id": row["id"], "applied": bool(row["applied"]),
-                          "evidence_query": _run_query(read, row["id"])}
+                          "evidence_query": read.offer(_run_summary(row["id"]))}
                          for row in rows],
             "omitted_count": count - len(rows)}
 

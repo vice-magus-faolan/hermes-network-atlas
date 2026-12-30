@@ -13,7 +13,7 @@ import json
 import time
 
 from .config import Policy
-from .errors import RequestError
+from .errors import BoundsError, RequestError
 from .facts import ORIGINAL_EVIDENCE_COLUMNS, checked_evidence
 from .identification import identify
 from .storage import Store, response_json, timestamp
@@ -26,7 +26,7 @@ from .topology import TopologySnapshot, route_answer
 def _bounded(store: Store, sql: str, bindings: tuple, maximum: int) -> list:
     rows = store.connection.execute(sql + " LIMIT ?", (*bindings, maximum + 1)).fetchall()
     if len(rows) > maximum:
-        raise ValueError("identity lineage exceeds configured detail bound")
+        raise BoundsError("identity lineage exceeds configured detail bound")
     return rows
 
 
@@ -43,7 +43,7 @@ def _application(store: Store, batch: str, cache: dict) -> dict | None:
         cache[batch] = None
         return None
     if len(row["result_json"].encode("utf-8")) > maximum:
-        raise ValueError("stored application exceeds configured byte bound")
+        raise BoundsError("stored application exceeds configured byte bound")
     result = json.loads(row["result_json"])
     validate_application(store, result, batch)
     reasons = {}
@@ -61,7 +61,7 @@ def _reason(application: dict | None, ids: set[str], maximum: int) -> tuple[str 
     reasons = sorted({entry["reason"] for entry in entries})
     candidates = sorted({candidate for entry in entries for candidate in entry.get("candidate_device_ids", [])})
     if len(candidates) > maximum:
-        raise ValueError("identity candidates exceed configured detail bound")
+        raise BoundsError("identity candidates exceed configured detail bound")
     return "; ".join(reasons) or None, candidates
 
 
@@ -241,21 +241,6 @@ def _identification(store: Store, params: dict, now: datetime) -> dict:
     return {**page, "identification": identify(store, item, now)}
 
 
-def explains(store: Store, evidence_id: str, now: datetime) -> bool:
-    """Whether an evidence_id query answers in this snapshot, by running it.
-
-    It bounds candidates, their records, saved receipts and bytes. Repeating those rules
-    elsewhere would let an advertised query refuse.
-    """
-    params = {"evidence_id": evidence_id, "limit": store.policy.limits.result_count, "offset": 0}
-    try:
-        response_json(_identification(store, params, now), store.policy.limits.output_bytes)
-    except ValueError:
-        store.check_deadline()
-        return False
-    return True
-
-
 def _current_identity(store: Store, row, batch, application, applications: dict) -> tuple[str, dict | None]:
     maximum = store.policy.limits.observations
     identity = _identity(store, row, batch, application, applications, maximum)
@@ -326,6 +311,12 @@ def _summary(store: Store, params: dict, now: datetime) -> dict:
             "reachability": "historical evidence only; current reachability not established"}
 
 
+def read_evidence(store: Store, params: dict, now: datetime) -> dict:
+    """Answer one validated view=unresolved request inside the caller's snapshot."""
+    read = _identification if "evidence_id" in params else _summary if params.get("summary") else _page
+    return read(store, params, now)
+
+
 def query_evidence(policy: Policy, params: dict, now: datetime) -> dict:
     """Bound SQL and Python work by one policy deadline; never create a missing store."""
     deadline = time.monotonic() + policy.limits.operation_timeout_seconds
@@ -341,8 +332,7 @@ def query_evidence(policy: Policy, params: dict, now: datetime) -> dict:
         response_json(result, policy.limits.output_bytes)
         return result
     with Store(policy, deadline=deadline) as store, store.snapshot():
-        read = _identification if "evidence_id" in params else _summary if params.get("summary") else _page
-        result = read(store, params, now)
+        result = read_evidence(store, params, now)
         response_json(result, policy.limits.output_bytes)
         store.check_deadline()
         return result

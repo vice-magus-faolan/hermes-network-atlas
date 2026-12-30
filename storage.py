@@ -18,7 +18,7 @@ from uuid import uuid4
 from collections.abc import Iterator
 
 from .config import Policy
-from .errors import RequestError, StoreError, UpgradeRequiredError
+from .errors import BoundsError, RequestError, StoreError, UpgradeRequiredError
 
 SCHEMA_VERSION = 6
 IMMUTABLE_TABLES = ("batches", "probes", "observations", "applications", "audit_events", "access_evidence")
@@ -62,7 +62,7 @@ def response_json(value: object, maximum: int) -> str:
     """
     content = json.dumps(value, ensure_ascii=True, sort_keys=True, allow_nan=False) + "\n"
     if len(content.encode("utf-8")) > maximum:
-        raise ValueError("response exceeds configured byte bound")
+        raise BoundsError("response exceeds configured byte bound")
     return content
 
 

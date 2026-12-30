@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from ipaddress import ip_address, ip_network
 import json
 
+from .errors import BoundsError
 from .facts import evidence
 from .discovery_parse import NEIGHBOR_STATES
 from .identity import mac_address
@@ -64,7 +65,7 @@ def _rows(store: Store, sql: str, args: tuple = ()) -> list:
     store.check_deadline()
     rows = store.connection.execute(sql + " LIMIT ?", (*args, store.policy.limits.observations + 1)).fetchall()
     if len(rows) > store.policy.limits.observations:
-        raise ValueError("topology evidence exceeds configured observation bound")
+        raise BoundsError("topology evidence exceeds configured observation bound")
     return rows
 
 

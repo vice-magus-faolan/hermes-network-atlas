@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+from .errors import BoundsError
 from .facts import ORIGINAL_EVIDENCE_COLUMNS, checked_evidence
 from .storage import Store, encode
 
@@ -19,7 +20,7 @@ def original_rows(store: Store, batch_id: str) -> list:
         "WHERE o.batch_id=? AND o.entity_id IS NULL ORDER BY o.id LIMIT ?",
         (store.policy.limits.output_bytes + 1,) * 3 + (batch_id, store.policy.limits.observations + 1)).fetchall()
     if len(rows) > store.policy.limits.observations:
-        raise ValueError("uncertainty summary exceeds configured observation bound")
+        raise BoundsError("uncertainty summary exceeds configured observation bound")
     for row in rows:
         checked_evidence(store, row)
     return rows

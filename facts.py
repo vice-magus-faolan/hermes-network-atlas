@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import json
 import sqlite3
 
+from .errors import BoundsError
 from .storage import Store, timestamp
 
 OPERATOR_FIELDS = ("canonical_name", "description", "device_type", "retired")
@@ -32,7 +33,7 @@ def checked_evidence(store: Store, row) -> dict:
     store.check_deadline()
     for key in ("subject_anchor", "value_json", "explanation"):
         if row[key] is not None and len(row[key].encode("utf-8")) > store.policy.limits.output_bytes:
-            raise ValueError("stored evidence exceeds configured byte bound")
+            raise BoundsError("stored evidence exceeds configured byte bound")
     value = evidence(row)
     if row["subject_kind"] == "address" and not isinstance(value["value"], dict):
         raise ValueError("invalid stored address evidence")
@@ -96,7 +97,7 @@ def selected_facts(connection: sqlite3.Connection, kind: str, entity: str,
                               "ORDER BY field,source,observed_at,id LIMIT ?",
                               (*params, kind, entity, maximum + 1)).fetchall()
     if len(rows) > maximum:
-        raise ValueError("canonical evidence exceeds configured result bound")
+        raise BoundsError("canonical evidence exceeds configured result bound")
     fields = {}
     for row in rows:
         item = fields.setdefault(row["field"], {"value": None, "conflict": False, "evidence": []})
@@ -122,6 +123,16 @@ def evidence(row: sqlite3.Row) -> dict:
             "source": row["source"], "confidence": row["confidence"], "observed_at": row["observed_at"],
             "evidence_kind": row["evidence_kind"], "qualified": bool(row["qualified"]),
             "explanation": row["explanation"], "neighbor_state": row["neighbor_state"]}
+
+
+def history_page(store: Store, params: dict) -> dict:
+    """The complete view=history answer, also used to check a history link before it is offered."""
+    store.require("devices", params["device_id"])
+    rows = store.connection.execute(
+        "SELECT * FROM observations WHERE " + DEVICE_HISTORY + " ORDER BY observed_at,id LIMIT :count OFFSET :offset",
+        {"device": params["device_id"], "count": params["limit"] + 1, "offset": params["offset"]}).fetchall()
+    return {"observations": [evidence(row) for row in rows[:params["limit"]]],
+            "has_more": len(rows) > params["limit"], "limit": params["limit"], "offset": params["offset"]}
 
 
 def freshness(row: sqlite3.Row, now: datetime, stale_days: int) -> str:
