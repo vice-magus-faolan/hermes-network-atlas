@@ -21,9 +21,11 @@ from .uncertainty import Subjects, original_rows, summarize, validate_applicatio
 from .topology import TopologySnapshot, route_answer
 
 
-def _bounded(store: Store, sql: str, bindings: tuple) -> list:
-    rows = store.connection.execute(sql + " LIMIT ?", (*bindings, store.policy.limits.result_count + 1)).fetchall()
-    if len(rows) > store.policy.limits.result_count:
+# Answers that list candidates pass maximum=limits.result_count, so they refuse instead of
+# hiding one. The batch summary only counts them, so its limits.observations ceiling applies.
+def _bounded(store: Store, sql: str, bindings: tuple, maximum: int) -> list:
+    rows = store.connection.execute(sql + " LIMIT ?", (*bindings, maximum + 1)).fetchall()
+    if len(rows) > maximum:
         raise ValueError("identity lineage exceeds configured detail bound")
     return rows
 
@@ -52,13 +54,13 @@ def _application(store: Store, batch: str, cache: dict) -> dict | None:
     return cache[batch]
 
 
-def _reason(store: Store, application: dict | None, ids: set[str]) -> tuple[str | None, list[str]]:
+def _reason(application: dict | None, ids: set[str], maximum: int) -> tuple[str | None, list[str]]:
     if application is None:
         return None, []
     entries = [entry for evidence_id in ids for entry in application["reasons"].get(evidence_id, [])]
     reasons = sorted({entry["reason"] for entry in entries})
     candidates = sorted({candidate for entry in entries for candidate in entry.get("candidate_device_ids", [])})
-    if len(candidates) > store.policy.limits.result_count:
+    if len(candidates) > maximum:
         raise ValueError("identity candidates exceed configured detail bound")
     return "; ".join(reasons) or None, candidates
 
@@ -78,7 +80,7 @@ def _subject_match(row) -> tuple[str, tuple]:
             (row["subject_kind"], row["subject_anchor"], row["field"], row["value_json"]))
 
 
-def _copied_devices(store: Store, row, batch: str, *, exact: bool) -> list[str]:
+def _copied_devices(store: Store, row, batch: str, maximum: int, *, exact: bool) -> list[str]:
     match, bindings = _subject_match(row)
     restriction = " AND o.field=? AND o.value_json=? AND o.probe_id=?" if exact else ""
     values = (*bindings, row["field"], row["value_json"], row["probe_id"]) if exact else bindings
@@ -90,7 +92,7 @@ def _copied_devices(store: Store, row, batch: str, *, exact: bool) -> list[str]:
         "LEFT JOIN addresses a ON o.subject_kind='address' AND a.id=o.entity_id "
         "LEFT JOIN interfaces ai ON ai.id=a.interface_id WHERE " + match + restriction +
         " AND o.batch_id=? AND o.entity_id IS NOT NULL AND resolved_device IS NOT NULL ORDER BY resolved_device",
-        (*values, batch))
+        (*values, batch), maximum)
     return [entry["resolved_device"] for entry in rows]
 
 
@@ -104,7 +106,7 @@ def _state(application: dict | None, reason: str | None, candidates: list, resol
     return "reconciled_unresolved" if reason else "applied_without_identity_result"
 
 
-def _lineage(store: Store, row, batch, application: dict | None, applications: dict) -> dict | None:
+def _lineage(store: Store, row, batch, application: dict | None, applications: dict, maximum: int) -> dict | None:
     match, bindings = _subject_match(row)
     sequence = application["sequence"] if application else 0
     later = store.connection.execute(
@@ -120,20 +122,20 @@ def _lineage(store: Store, row, batch, application: dict | None, applications: d
     if latest is None:
         raise ValueError("lineage application missing from snapshot")
     originals = _bounded(store, "SELECT o.id FROM observations o WHERE " + match +
-                         " AND o.batch_id=? AND o.entity_id IS NULL ORDER BY o.id", (*bindings, later["id"]))
-    reason, candidates = _reason(store, latest, {entry["id"] for entry in originals})
-    resolved = _copied_devices(store, row, later["id"], exact=False)
+                         " AND o.batch_id=? AND o.entity_id IS NULL ORDER BY o.id", (*bindings, later["id"]), maximum)
+    reason, candidates = _reason(latest, {entry["id"] for entry in originals}, maximum)
+    resolved = _copied_devices(store, row, later["id"], maximum, exact=False)
     state = _state(latest, reason, candidates, resolved)
     return {"id": latest["id"], "batch_id": latest["batch_id"], "applied_at": latest["applied_at"],
             "state": state, "identity_reason": reason,
             "candidate_device_ids": candidates, "resolved_device_ids": resolved}
 
 
-def _identity(store: Store, row, batch, application: dict | None, applications: dict) -> dict:
-    reason, candidates = _reason(store, application, {row["id"]})
-    resolved = _copied_devices(store, row, batch["id"], exact=True) if application else []
+def _identity(store: Store, row, batch, application: dict | None, applications: dict, maximum: int) -> dict:
+    reason, candidates = _reason(application, {row["id"]}, maximum)
+    resolved = _copied_devices(store, row, batch["id"], maximum, exact=True) if application else []
     state = _state(application, reason, candidates, resolved)
-    lineage = _lineage(store, row, batch, application, applications)
+    lineage = _lineage(store, row, batch, application, applications, maximum)
     if lineage:
         state = {"resolved_in_batch": "subsequently_resolved", "reconciled_conflicting": "subsequently_conflicting",
                  "reconciled_unresolved": "subsequently_unresolved"}.get(
@@ -169,11 +171,11 @@ def _batch_summary(store: Store, batch) -> dict:
             "scope_absence_eligible": batch["completion"] == "complete" and totals["absence_eligible_count"] > 0}
 
 
-def _address_candidates(store: Store, address: str | None) -> list[str]:
+def _address_candidates(store: Store, address: str | None, maximum: int) -> list[str]:
     if address is None:
         return []
     rows = _bounded(store, "SELECT DISTINCT i.device_id FROM addresses a JOIN interfaces i ON i.id=a.interface_id "
-                    "WHERE a.address=? AND a.ended_at IS NULL ORDER BY i.device_id", (address,))
+                    "WHERE a.address=? AND a.ended_at IS NULL ORDER BY i.device_id", (address,), maximum)
     return [row["device_id"] for row in rows]
 
 
@@ -187,7 +189,8 @@ def _detail(store: Store, row, now: datetime, batches: dict, applications: dict)
     batch = batches[batch_id]["record"]
     value = checked_evidence(store, row)
     address = value["value"].get("address") if row["subject_kind"] == "address" else None
-    candidates = _address_candidates(store, address)
+    maximum = store.policy.limits.result_count
+    candidates = _address_candidates(store, address, maximum)
     probe = store.connection.execute("SELECT id,probe_name,outcome,diagnostic_code,coverage_kind,coverage_value,"
                                      "started_at,ended_at,absence_eligible FROM probes WHERE id=? AND batch_id=?",
                                      (row["probe_id"], batch_id)).fetchone()
@@ -196,7 +199,7 @@ def _detail(store: Store, row, now: datetime, batches: dict, applications: dict)
             "probe": dict(probe) if probe else None, "freshness": _freshness(row, now, store.policy.stale_after_days),
             "historical_responder_evidence": _responder(row),
             "current_address_candidate_device_ids": candidates, "address_ownership_conflict": len(candidates) > 1,
-            **_identity(store, row, batch, applications[batch_id], applications)}
+            **_identity(store, row, batch, applications[batch_id], applications, maximum)}
 
 
 def _page(store: Store, params: dict, now: datetime) -> dict:
@@ -238,12 +241,28 @@ def _identification(store: Store, params: dict, now: datetime) -> dict:
     return {**page, "identification": identify(store, item, now)}
 
 
+def explains(store: Store, evidence_id: str, now: datetime) -> bool:
+    """Whether an evidence_id query answers in this snapshot, by running it.
+
+    It bounds candidates, their records, saved receipts and bytes. Repeating those rules
+    elsewhere would let an advertised query refuse.
+    """
+    params = {"evidence_id": evidence_id, "limit": store.policy.limits.result_count, "offset": 0}
+    try:
+        response_json(_identification(store, params, now), store.policy.limits.output_bytes)
+    except ValueError:
+        store.check_deadline()
+        return False
+    return True
+
+
 def _current_identity(store: Store, row, batch, application, applications: dict) -> tuple[str, dict | None]:
-    identity = _identity(store, row, batch, application, applications)
+    maximum = store.policy.limits.observations
+    identity = _identity(store, row, batch, application, applications, maximum)
     state = identity["identity_state"]
     current = identity["lineage"] or identity
     value = checked_evidence(store, row)["value"]
-    candidates = _address_candidates(store, value["address"]) if row["subject_kind"] == "address" else []
+    candidates = _address_candidates(store, value["address"], maximum) if row["subject_kind"] == "address" else []
     if len(candidates) > 1:
         return "current_unresolved", {"evidence_id": row["id"], "reason": "address_ownership",
                                       "candidate_device_ids": candidates}

@@ -177,7 +177,7 @@ read-only from UTC time and stale_after_days (default 14 days); retirement is st
 
 ## Read-only query and maps
 
-`network_query` defaults to a device page. It supports view=devices/status/history/unresolved/endpoints/topology/changes/connections,
+`network_query` defaults to a device page. It supports view=devices/status/history/unresolved/endpoints/topology/changes/connections/health,
 device_id, name (friendly name or hostname), address (current assignments),
 device_type, status, access_method=ssh, relationship, related_to, text, limit and
 offset. Filters intersect; relationship queries match either endpoint. Inferred
@@ -221,6 +221,12 @@ both interfaces, current addresses, direction, provenance and uncertainty. It us
 same link eligibility as device details and maps. Only `hosted_on` and `routes_via`
 establish a dependency, of the source on the target. See
 [what connects to a device](operator-guide.md#what-connects-to-a-device-and-what-depends-on-it).
+
+`view=health` summarizes what needs attention, accepting only pagination. It applies the
+freshness, fact selection, assignment, alias and lineage rules of the other views, counts
+each current problem once, and gives bounded examples with a query for their records.
+Shared history and this profile's collection coverage are separate sections. See
+[what needs attention](operator-guide.md#what-needs-attention).
 
     hermes network-atlas query --query-json '{"access_method":"ssh","limit":10}'
     hermes network-atlas query --query-json '{"view":"history","device_id":"<device-id>","limit":10}'

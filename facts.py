@@ -13,6 +13,13 @@ DEVICE_FIELDS = (*OPERATOR_FIELDS, "hostname", "os", "manufacturer", "ssh_alias"
 INTERFACE_FIELDS = ("name", "interface_type", "state", "mac_address")
 RELATION_TYPES = ("physical", "virtual", "parent", "bridge_member", "routes_via", "hosted_on", "unknown")
 
+# Everything recorded about one :device, its interfaces, addresses and relationships.
+# Naming every stored subject kind lets the fact_lookup index serve it, not a full scan.
+DEVICE_HISTORY = """(subject_kind IN ('device','interface','address','relationship','route','neighbor')
+  AND entity_id IN (SELECT :device UNION ALL SELECT id FROM interfaces WHERE device_id=:device UNION ALL
+    SELECT a.id FROM addresses a JOIN interfaces i ON i.id=a.interface_id WHERE i.device_id=:device UNION ALL
+    SELECT id FROM relations WHERE source_device=:device OR target_device=:device))"""
+
 # Shared bounded payloads; selection, ordering and row ceilings stay with callers.
 ORIGINAL_EVIDENCE_COLUMNS = (
     "o.id,o.batch_id,o.probe_id,o.subject_kind,substr(o.subject_anchor,1,?) AS subject_anchor,"

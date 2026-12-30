@@ -8,7 +8,7 @@ import re
 
 from .config import NAME_PATTERN, Policy, active_scope_allowed
 from .errors import RequestError
-from .facts import RELATION_TYPES, evidence, freshness, selected_facts, selection_cte
+from .facts import DEVICE_HISTORY, RELATION_TYPES, evidence, freshness, selected_facts, selection_cte
 from .storage import Store, timestamp, utc_now
 from .updates import DEVICE_TYPES, _text
 from .inspection_evidence import latest_inspection, most_recent_inspection
@@ -19,11 +19,14 @@ from .endpoints import endpoint_counts, query_endpoints
 from .topology import TopologySnapshot, query_topology, relation_condition
 from .changes import query_changes
 from .connections import query_connections
+from .health import query_health
 
 QUERY_KEYS = {"view", "device_id", "name", "address", "device_type", "status", "access_method",
               "relationship", "related_to", "text", "limit", "offset", "batch_id", "summary", "since", "until",
               "evidence_version", "evidence_id"}
 STATUSES = ("known", "observed", "stale", "retired", "unknown")
+# Examples per finding of the health view, unless the caller asks for more.
+HEALTH_EXAMPLES = 5
 
 
 def validate_query(params: object, policy: Policy) -> dict:
@@ -35,7 +38,7 @@ def validate_query(params: object, policy: Policy) -> dict:
         if key not in {"limit", "offset", "summary"}:
             _text(value, policy.limits.input_chars, key)
     _enum(result, "view", ("devices", "status", "history", "unresolved", "endpoints", "topology", "changes",
-                           "connections"))
+                           "connections", "health"))
     _enum(result, "device_type", DEVICE_TYPES)
     _enum(result, "status", STATUSES)
     _enum(result, "access_method", ("ssh",))
@@ -49,7 +52,9 @@ def validate_query(params: object, policy: Policy) -> dict:
                 raise ValueError("noncanonical address")
         except ValueError as exc:
             raise RequestError("address: canonical unscoped IP address required") from exc
-    result["limit"] = _page(result.get("limit", policy.limits.result_count), 1, policy.limits.result_count, "limit")
+    maximum = policy.limits.result_count
+    default = min(HEALTH_EXAMPLES, maximum) if result.get("view") == "health" else maximum
+    result["limit"] = _page(result.get("limit", default), 1, maximum, "limit")
     result["offset"] = _page(result.get("offset", 0), 0, policy.limits.page_offset, "offset")
     _validate_view(params)
     return result
@@ -63,6 +68,7 @@ def _validate_view(params: dict) -> None:
                "topology": {"view", "address", "batch_id", "limit", "offset"},
                "changes": {"view", "since", "until", "limit", "offset", "evidence_version"},
                "connections": {"view", "device_id", "limit", "offset"},
+               "health": {"view", "limit", "offset"},
                "devices": QUERY_KEYS - {"batch_id", "summary", "since", "until", "evidence_version", "evidence_id"}}
     if view == "connections" and "device_id" not in params:
         raise RequestError("device_id: connections view requires one existing device ID; names can repeat, so list "
@@ -459,11 +465,9 @@ def summary(store: Store, now: datetime) -> dict:
 
 def _history(store: Store, params: dict) -> dict:
     store.require("devices", params["device_id"])
-    rows = store.connection.execute("""SELECT * FROM observations WHERE entity_id=? OR entity_id IN
-      (SELECT id FROM interfaces WHERE device_id=?) OR entity_id IN
-      (SELECT a.id FROM addresses a JOIN interfaces i ON i.id=a.interface_id WHERE i.device_id=?) OR entity_id IN
-      (SELECT id FROM relations WHERE source_device=? OR target_device=?) ORDER BY observed_at,id LIMIT ? OFFSET ?""",
-      (params["device_id"],) * 5 + (params["limit"] + 1, params["offset"])).fetchall()
+    rows = store.connection.execute(
+        "SELECT * FROM observations WHERE " + DEVICE_HISTORY + " ORDER BY observed_at,id LIMIT :count OFFSET :offset",
+        {"device": params["device_id"], "count": params["limit"] + 1, "offset": params["offset"]}).fetchall()
     return {"observations": [evidence(row) for row in rows[:params["limit"]]],
             "has_more": len(rows) > params["limit"], "limit": params["limit"], "offset": params["offset"]}
 
@@ -482,6 +486,8 @@ def query(policy: Policy, params: object, *, now: datetime | None = None) -> dic
         return query_changes(policy, args, clock)
     if args.get("view") == "connections":
         return query_connections(policy, args, clock)
+    if args.get("view") == "health":
+        return query_health(policy, args, clock)
     if not policy.database.exists():
         if args.get("view") == "history":
             raise RequestError("device_id: select an existing atlas entity")

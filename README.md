@@ -195,7 +195,8 @@ Replace DEVICE_ID and BATCH_ID with returned IDs. Collection examples require
 matching local policy (the quick start enables only passive discovery).
 
 - `network_query` — read stored inventory, status and guidance, or history; never discover.
-  Example: `{"limit":10,"offset":0}`. For [what changed](docs/operator-guide.md#what-changed-since-last-week)
+  Example: `{"limit":10,"offset":0}`. For [what needs attention](docs/operator-guide.md#what-needs-attention)
+  and why: `{"view":"health"}`. For [what changed](docs/operator-guide.md#what-changed-since-last-week)
   across the network: `{"view":"changes","since":"2026-10-02T12:00:00Z"}`. For
   [what connects to a device and depends on it](docs/operator-guide.md#what-connects-to-a-device-and-what-depends-on-it):
   `{"view":"connections","device_id":"DEVICE_ID"}`.

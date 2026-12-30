@@ -588,6 +588,126 @@ and `limit`, increasing `offset` (for example 10 after offset 0
 with limit 10). Local policy can lower pagination ceilings. Oversized entity
 evidence refuses rather than hiding conflicts; use paginated history for detail.
 
+### What needs attention
+
+Ask what in the stored inventory needs attention, why, and which records support it.
+This reads saved evidence only; it collects and changes nothing:
+
+```sh
+hermes -p PROFILE network-atlas query --query-json '{"view":"health"}'
+```
+
+Shortened synthetic output:
+
+```json
+{"as_of": "2026-10-20T12:00:00.000000Z", "stale_before": "2026-10-06T12:00:00.000000Z",
+ "needs_attention": ["stale_devices", "address_conflicts", "unresolved_identities", "incomplete_coverage", "unknown_coverage"],
+ "shared_history": {"device_count": 5, "device_status_counts": {"observed": 3, "stale": 1, "known": 1, "retired": 0},
+   "findings": [
+     {"finding": "stale_devices", "count": 1, "unit": "devices", "omitted_count": 0, "examples": [
+       {"device": {"device_id": "DEVICE_ID", "canonical_name": "nas"},
+        "reason": "The last direct evidence is from 2026-09-30T12:00:00.000000Z.",
+        "evidence_query": {"view": "history", "device_id": "DEVICE_ID", "limit": 1, "offset": 3}}]}]},
+ "collection": {"scope_count": 3, "state_counts": {"partial": 1, "never_collected": 1, "current": 1},
+   "findings": [
+     {"finding": "incomplete_coverage", "count": 1, "unit": "collection scopes of this profile", "examples": [
+       {"collector": "ping", "scope_name": "lab", "state": "partial",
+        "reason": "Some checks of the latest run did not succeed.",
+        "shortfalls": [{"outcome": "timeout", "diagnostic_code": "deadline_exceeded", "check_count": 2}],
+        "evidence_query": {"view": "unresolved", "batch_id": "BATCH_ID", "summary": true}}]}]}}
+```
+
+1. Read `needs_attention`. It names every finding with a count above zero.
+2. For each one read `count` with its `unit`, then `meaning` and the `reason` of each
+   example.
+3. Pass an `evidence_query` unchanged to `query --query-json` or `network_query` to
+   read the records behind an example. Cited evidence keeps its `id`, `source`,
+   `confidence` and `qualified`, so observations, operator assertions and inference
+   stay distinguishable.
+
+What an `evidence_query` opens depends on the finding:
+
+- Stale devices: the history page of the device that ends with its last direct evidence.
+- Conflicts: each entry of `supporting_records` has its own query, for the history page
+  of `device_id` that ends with the record `evidence_id`. The first two entries always
+  disagree or belong to different devices, even when `limit` is 1 and the example shows
+  only one side.
+- Unresolved identities: the explanation of that record, with its candidate devices. If
+  that would refuse, for example because there are more candidates than
+  `limits.result_count`, the query opens the summary of the record's run instead. The
+  summary counts conflicts without listing candidates; `omitted_candidate_count` in the
+  example says how many are not shown.
+- Collection findings: the summary of the latest run, or `view=status` when there is none.
+
+`evidence_query` is null when local limits reach no answer: the record is beyond
+`limits.page_offset`, or the run is larger than `limits.observations` or
+`limits.output_bytes`. The example still cites the record or run.
+
+`shared_history` covers every record in the selected store, whichever profile
+collected it:
+
+| `finding` | Counts |
+| --- | --- |
+| `stale_devices` | Devices whose last direct evidence is older than `retention.stale_after_days`. |
+| `address_conflicts` | Addresses currently assigned to several devices. |
+| `field_conflicts` | Device or interface fields whose best evidence disagrees. |
+| `mac_conflicts` | MAC addresses recorded on several devices. |
+| `ssh_alias_conflicts` | SSH aliases that one profile maps to several devices. |
+| `unresolved_identities` | MACs, addresses or inspected hosts that applied evidence could not tie to one device. |
+
+`collection` covers only this profile. It gives each LAN or SSH scope that current policy
+lets the profile collect one state, from the profile's own latest run:
+
+| `finding` | States |
+| --- | --- |
+| `incomplete_coverage` | `partial` and `failed`: checks went wrong or timed out; `shortfalls` counts them. |
+| `unknown_coverage` | `never_collected`, `outdated` (older than `retention.stale_after_days`), `future_run` (check the clocks) and `coverage_not_recorded`. |
+| `unapplied_runs` | `awaiting_reconciliation`: the run is saved, but the findings above do not include its evidence yet. |
+
+**None of these findings means that a device is offline.** Staleness is the age of a
+record. A timeout can mean that nothing answered, or that something blocked the check.
+Nothing here permits an action either: `view=status` lists what this profile may do now.
+
+Only current problems count. An ended address assignment, sources that agree again and
+evidence that a later run identified are history. Repeated evidence of one problem is
+one entry; `observation_count` says how many records remain behind it.
+
+`other_profile_runs` lists the latest runs that other profiles saved in a shared store.
+They are never coverage for this profile. Atlas cannot see those profiles' policies, so
+it does not judge their coverage.
+
+Limits:
+
+- `limit` (default 5) sets the examples per finding and the records inside each example,
+  except that `supporting_records` has at least two entries. `offset` pages the examples
+  of every finding together; continue while `has_more` is true. Counts always cover
+  everything. Pages are separate reads, so repeat from offset 0 if evidence was saved in
+  between.
+- Findings can overlap. A misassigned alias also leaves its inspected host unresolved. Do
+  not add counts together.
+- Many unresolved entries are normal. An address without a MAC, or a phone with a private
+  MAC, stays unresolved for good. `breakdown` counts entries seen directly or only in a
+  cache, entries whose newest evidence is stale, and addresses that some device currently
+  holds. The same machine can appear once by MAC and once by address.
+- `ordinary_host_interface_count` counts loopback, virtual and other interfaces without a
+  unique stable MAC on hosts that are themselves identified. They are not findings. If a
+  run's own interfaces are recorded on several devices, its host is not identified: all
+  its unresolved interface records count together as one unresolved host.
+- The usual ping run is stored as `partial`, because network and broadcast addresses are
+  never checked. If nothing else is missing, its state is `current_except_excluded`,
+  which is not a finding.
+- Only each scope's latest run is judged. An older unapplied run is still counted by
+  `unapplied_local_batches` in `view=status`.
+- Conflicts between retired devices only, and fields of a retired device, are left out.
+- Next hops of SSH routes, doubts about a device's links and TCP/UDP endpoint results
+  are not included; `not_included` names their views.
+- Work grows with stored history. An exceeded operation deadline or a response over
+  `limits.output_bytes` refuses instead of returning a partial answer. A smaller `limit`
+  helps with the byte limit.
+- An `evidence_query` is chosen for the records stored at that moment. Evidence added
+  later can shift a history page, so compare the returned `id`, or ask again.
+- No finding means that none is recorded, not that the network is healthy.
+
 ### What changed since last week
 
 Compare stored evidence at two times across the whole inventory. This reads saved
