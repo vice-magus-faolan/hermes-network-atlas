@@ -710,8 +710,10 @@ Limits:
   with a private MAC, also counts as one unresolved host. It stops counting when a run
   collected later identifies the host. That run must be reconciled and come from the same
   profile and the same network and CIDR, or SSH alias. All such later runs must name the
-  same single device, and nothing in the earlier run may match another device. Its
-  interfaces then count as ordinary host interfaces. This changes only the count: the
+  same single device. The host's own interfaces and addresses, in the earlier run and in
+  every later reconciled run of that scope, must not match another device, even if a newer
+  record has since replaced the match. Cached neighbors do not matter here. The earlier
+  run's interfaces then count as ordinary host interfaces. This changes only the count: the
   records stay stored and unlinked, and `view=unresolved` still shows their saved outcome.
 - The usual ping run is stored as `partial`, because network and broadcast addresses are
   never checked. If nothing else is missing, its state is `current_except_excluded`,

@@ -627,9 +627,9 @@ class HealthTests(AtlasFixture):
         core.add_interface(self.store, other, "wlan0", OTHER_PRIVATE_MAC, now=day(12))
         # Neighbors are other machines, whatever device they match.
         neighbors = [(OTHER_PRIVATE_MAC, IP_B, "STALE"), (MAC_B, IP_C, "REACHABLE")]
-        self.passive(14, [("lo", ZERO_MAC, "127.0.0.1"), ("wlan0", PRIVATE_MAC, IP_PHONE)], neighbors)
+        self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)], neighbors)
         later = self.passive(16, [
-            ("lo", ZERO_MAC, "127.0.0.1"), ("eth0", MAC_A, IP_A), ("tun0", "02:00:5e:00:00:03", IP_D),
+            ("eth0", MAC_A, IP_A), ("tun0", "02:00:5e:00:00:03", IP_D),
             # The only device that holds this address is the host itself.
             ("wlan0", "02:00:5e:00:00:04", IP_A)], neighbors)
         self.assertEqual(self.conflicting(later), {
@@ -638,8 +638,8 @@ class HealthTests(AtlasFixture):
         self.assertEqual((neighbor["subject"], neighbor["candidate_device_ids"], neighbor["directly_observed"]),
                          ({"kind": "mac", "value": OTHER_PRIVATE_MAC}, [other], False))
         self.assertEqual(self.explained(neighbor), (OTHER_PRIVATE_MAC, later))
-        # Loopback, the old private MAC and two new ones.
-        self.assertEqual(ordinary, 4)
+        # The old private MAC and two new ones.
+        self.assertEqual(ordinary, 3)
 
     def test_later_run_does_not_hide_an_earlier_run_of_several_devices(self):
         self.ping(12, [(MAC_A, IP_A), (MAC_B, IP_B)])

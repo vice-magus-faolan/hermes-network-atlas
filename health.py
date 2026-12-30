@@ -80,26 +80,38 @@ _LATEST_RUNS = """SELECT r.*,EXISTS (SELECT 1 FROM applications p WHERE p.batch_
 # virtual interface is not an unidentified machine unless it matches another device.
 # A run whose own interfaces belong to several devices has no identified host.
 # A run with no attached interface at all takes the host of later applied runs of the same
-# profile and exact scope, if together they name one device and nothing in the run points
-# to another. Later means collected later: a backlog is reconciled newest first.
+# profile and exact scope, if the host's own records in all these runs name no other device.
+# A record names the device it is attached to, or each device that it matched but could not be
+# tied to. Only an attached record proves a host. Replaced records still count as evidence
+# here, though not as findings. Later means collected later: a backlog is reconciled newest first.
 _UNRESOLVED = """WITH saved AS (
     SELECT json_extract(e.value,'$.evidence_id') AS evidence_id,
       MIN(COALESCE(json_extract(e.value,'$.candidate_device_ids'),'[]')) AS candidates
     FROM applications p,json_each(p.result_json,'$.unresolved') e GROUP BY 1),
-  owners AS (
-    SELECT c.batch_id,MIN(COALESCE(i.device_id,c.entity_id)) AS lowest,MAX(COALESCE(i.device_id,c.entity_id)) AS highest
+  named AS (
+    SELECT c.batch_id,COALESCE(i.device_id,c.entity_id) AS device_id,1 AS attached
     FROM observations c LEFT JOIN addresses a ON c.subject_kind='address' AND a.id=c.entity_id
       LEFT JOIN interfaces i ON i.id=COALESCE(a.interface_id,c.entity_id)
     WHERE c.batch_id IS NOT NULL AND c.entity_id IS NOT NULL AND c.subject_kind IN ('device','interface','address')
-      AND c.evidence_kind IN ('ssh_response','local_interface') GROUP BY c.batch_id),
+      AND c.evidence_kind IN ('ssh_response','local_interface')
+    UNION ALL
+    SELECT o.batch_id,d.id,0 FROM saved s CROSS JOIN observations o ON o.id=s.evidence_id
+      CROSS JOIN devices d ON d.id IN (SELECT value FROM json_each(s.candidates) UNION ALL
+        SELECT device_id FROM interfaces WHERE mac_address=json_extract(o.subject_anchor,'$.value'))
+    WHERE o.evidence_kind IN ('ssh_response','local_interface')),
+  owners AS (
+    SELECT batch_id,MIN(device_id) AS first_named,MAX(device_id) AS last_named,
+      MIN(CASE WHEN attached THEN device_id END) AS lowest,MAX(CASE WHEN attached THEN device_id END) AS highest
+    FROM named GROUP BY batch_id),
   runs AS (
-    SELECT b.id,w.lowest,w.highest,MIN(w.lowest) OVER later AS later_lowest,MAX(w.highest) OVER later AS later_highest
+    SELECT b.id,w.lowest,w.highest,MIN(w.lowest) OVER onward AS later_owner,
+      MIN(w.first_named) OVER onward AS first_named,MAX(w.last_named) OVER onward AS last_named
     FROM batches b LEFT JOIN owners w ON w.batch_id=b.id
-    WINDOW later AS (PARTITION BY b.policy_context,b.collector,b.scope_name,b.scope_value
-      ORDER BY b.ended_at DESC,b.rowid DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)),
+    WINDOW onward AS (PARTITION BY b.policy_context,b.collector,b.scope_name,b.scope_value
+      ORDER BY b.ended_at DESC,b.rowid DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)),
   hosts AS (
-    SELECT id AS batch_id,CASE WHEN lowest=highest THEN lowest END AS run_host,
-      CASE WHEN lowest IS NULL AND later_lowest=later_highest THEN later_lowest END AS later_host FROM runs),
+    SELECT id AS batch_id,CASE WHEN lowest=highest THEN lowest
+      WHEN lowest IS NULL AND first_named=last_named THEN later_owner END AS host FROM runs),
   originals AS (
     SELECT o.*,b.policy_context,b.scope_kind,b.scope_name,json_extract(o.subject_anchor,'$.kind') AS anchor_kind,
       MAX(o.observed_at) OVER (PARTITION BY b.policy_context,o.subject_kind,o.subject_anchor,
@@ -109,16 +121,10 @@ _UNRESOLVED = """WITH saved AS (
     FROM observations o JOIN batches b ON b.id=o.batch_id JOIN applications p ON p.batch_id=b.id
     WHERE o.entity_id IS NULL AND o.subject_kind IN ('device','interface','address')),
   remaining AS (
-    SELECT o.*,s.candidates,h.run_host,h.later_host,o.evidence_kind IN ('ssh_response','local_interface') AS own,
-      CASE WHEN o.subject_kind='address' THEN json_extract(o.value_json,'$.address') END AS address,
-      EXISTS (SELECT 1 FROM json_each(s.candidates) c WHERE c.value<>h.later_host)
-        OR EXISTS (SELECT 1 FROM interfaces i WHERE i.mac_address=json_extract(o.subject_anchor,'$.value')
-          AND i.device_id<>h.later_host) AS elsewhere
+    SELECT o.*,s.candidates,h.host,o.evidence_kind IN ('ssh_response','local_interface') AS own,
+      CASE WHEN o.subject_kind='address' THEN json_extract(o.value_json,'$.address') END AS address
     FROM originals o JOIN saved s ON s.evidence_id=o.id LEFT JOIN hosts h ON h.batch_id=o.batch_id
     WHERE o.replaced_at IS NULL OR o.replaced_at<o.observed_at),
-  placed AS (
-    SELECT *,COALESCE(run_host,CASE WHEN MAX(own AND elsewhere) OVER (PARTITION BY batch_id)=0
-      THEN later_host END) AS host FROM remaining),
   subjects AS (
     SELECT *,own AND host IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM json_each(candidates) c WHERE c.value<>host) AS host_interface,
@@ -126,8 +132,8 @@ _UNRESOLVED = """WITH saved AS (
         WHEN address IS NOT NULL THEN 'address' ELSE 'label' END AS subject_type,
       CASE WHEN own AND host IS NULL THEN scope_name WHEN anchor_kind<>'mac' AND address IS NOT NULL THEN address
         ELSE json_extract(subject_anchor,'$.value') END AS subject,
-      EXISTS (SELECT 1 FROM addresses a WHERE a.address=placed.address AND a.ended_at IS NULL) AS on_record
-    FROM placed),
+      EXISTS (SELECT 1 FROM addresses a WHERE a.address=remaining.address AND a.ended_at IS NULL) AS on_record
+    FROM remaining),
   numbered AS (
     SELECT *,ROW_NUMBER() OVER (PARTITION BY policy_context,scope_kind,scope_name,host_interface,subject_type,subject
       ORDER BY qualified DESC,candidates<>'[]' DESC,observed_at DESC,id) AS position FROM subjects)
