@@ -84,7 +84,8 @@ class HealthTests(AtlasFixture):
                    for index, failure in enumerate(failures, 1)]
         probes.append(self.probe(number, "ping_coverage", "ping_response", ("none", ""), (), "command_failed",
                                  "incomplete_scope") if failures else
-                      self.probe(number, "ping_coverage", "ping_response", ("exact_network", "192.0.2.0/24")))
+                      self.probe(number, "ping_coverage", "ping_response", (
+                          "exact_network", (options.get("policy") or self.policy).networks[0].cidr)))
         return self.save("ping", number, tuple(probes), **options)
 
     def passive(self, number, interfaces=(), neighbors=(), **options):
@@ -649,13 +650,24 @@ class HealthTests(AtlasFixture):
         """Every shared finding with a count, so an extra or a hidden conflict shows."""
         return {name: count for name, count in self.problems(self.health(policy=policy)).items() if name in SHARED}
 
-    def end_holding(self, mac, policy):
-        """An operator ends the one current address assignment of a MAC."""
+    def holding(self, mac, address, policy):
+        """The one current assignment of an address to a MAC, and how many records are attached to it."""
+        with storage.Store(policy) as store:
+            (assignment, records), = store.connection.execute(
+                "SELECT a.id,(SELECT COUNT(*) FROM observations o WHERE o.subject_kind='address' AND o.entity_id=a.id) "
+                "FROM addresses a JOIN interfaces i ON i.id=a.interface_id "
+                "WHERE i.mac_address=? AND a.address=? AND a.ended_at IS NULL", (mac, address)).fetchall()
+        return assignment, records
+
+    def end_holding(self, mac, address, policy):
+        """An operator ends the one current assignment of an address to a MAC."""
+        assignment, _ = self.holding(mac, address, policy)
         with storage.Store(policy, writable=True) as store:
-            assignment, = store.connection.execute(
-                "SELECT a.id FROM addresses a JOIN interfaces i ON i.id=a.interface_id "
-                "WHERE i.mac_address=? AND a.ended_at IS NULL", (mac,)).fetchone()
             core.end_address(store, assignment, now=day(19))
+
+    def on_network(self, policy, **changes):
+        """The same profile and store, with a changed network name or CIDR."""
+        return replace(policy, networks=(replace(policy.networks[0], **changes),))
 
     def test_other_current_holder_keeps_the_earlier_host_unresolved(self):
         def share_mac(policy, retired):
@@ -695,23 +707,110 @@ class HealthTests(AtlasFixture):
                 self.assertEqual(self.explained(host, policy), (PRIVATE_MAC, first))
                 if address:
                     # An ended holding is history, but a candidate that was saved then stays evidence.
-                    self.end_holding(MAC_B, policy)
+                    self.end_holding(MAC_B, address, policy)
                     self.assertEqual(self.shared_problems(policy), {"unresolved_identities": 1} if before else {})
 
-    def test_other_current_holder_keeps_an_earlier_inspected_host_unresolved(self):
-        policy = self.separate("inspected")
-        self.ping(13, [(MAC_B, IP_PHONE)], policy=policy)
-        first = self.ssh(14, None, [("wlan0", PRIVATE_MAC, IP_PHONE)], policy=policy)
-        later = self.ssh(16, interfaces=[("eth0", MAC_A, IP_A)], policy=policy)
-        # Reconciling an inspection saves no candidate for an address that another device holds.
-        self.assertEqual((self.conflicting(first, policy), self.conflicting(later, policy)), (set(), set()))
-        self.assertEqual(self.shared_problems(policy), {"unresolved_identities": 1})
-        (host,), ordinary = self.unidentified(policy)
-        self.assertEqual((host["subject"], host["observation_count"], host["candidate_device_ids"], ordinary),
-                         ({"kind": "host", "value": "lab-router"}, 2, [], 0))
-        self.assertEqual(self.explained(host, policy), (PRIVATE_MAC, first))
-        self.end_holding(MAC_B, policy)
-        self.assertEqual((self.unidentified(policy), self.shared_problems(policy)), (([], 1), {}))
+    def test_holder_counts_only_with_evidence_from_the_scope_of_the_host(self):
+        # case: (policy of the ping that records B, its network name, whether B then counts against A)
+        cases = {
+            "same scope": (lambda policy: policy, "lab", True),
+            "other network name": (lambda policy: self.on_network(policy, name="guest"), "guest", False),
+            "other CIDR": (lambda policy: self.on_network(policy, cidr="192.0.2.0/25"), "lab", False),
+            "other profile": (lambda policy: replace(policy, home=policy.home / "other-profile"), "lab", False)}
+        # The address is an own record of the earlier run or of the later one, where A holds it too.
+        for address, reused in ((IP_PHONE, {}), (IP_A, {"address_conflicts": 1})):
+            for name, (reader, scope, counts) in cases.items():
+                with self.subTest(address=address, case=name):
+                    policy = self.separate(f"{name}-{address}".replace(" ", "-"))
+                    # B's evidence from the same scope at another address says nothing about this one.
+                    self.ping(13, [(MAC_B, IP_B)], policy=policy)
+                    first = self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)], policy=policy)
+                    later = self.passive(16, [("eth0", MAC_A, IP_A)], policy=policy)
+                    self.assertEqual((self.unidentified(policy), self.shared_problems(policy)), (([], 1), {}))
+
+                    self.ping(17, [(MAC_B, address)], policy=reader(policy), scope=scope)
+                    self.assertEqual((self.conflicting(first, policy), self.conflicting(later, policy)), (set(), set()))
+                    unresolved = {"unresolved_identities": 1, **reused}
+                    self.assertEqual(self.shared_problems(policy), unresolved if counts else reused)
+
+                    # Evidence from both scopes on one assignment: one matching record is enough.
+                    guest = self.on_network(policy, name="guest")
+                    self.ping(18, [(MAC_B, address)], **(
+                        {"policy": guest, "scope": "guest"} if counts else {"policy": policy}))
+                    self.assertEqual(self.holding(MAC_B, address, policy)[1], 2)
+                    self.assertEqual(self.shared_problems(policy), unresolved)
+                    (host,), ordinary = self.unidentified(policy)
+                    self.assertEqual((host["subject"], host["observation_count"], host["candidate_device_ids"],
+                                      ordinary), ({"kind": "host", "value": "lab"}, 2, [], 0))
+                    self.assertEqual(self.explained(host, policy), (PRIVATE_MAC, first))
+
+                    # A new assignment does not inherit the evidence of the ended one.
+                    self.end_holding(MAC_B, address, policy)
+                    self.assertEqual((self.unidentified(policy), self.shared_problems(policy)), (([], 1), {}))
+                    self.ping(19.5, [(MAC_B, address)], policy=guest, scope="guest")
+                    self.assertEqual(self.holding(MAC_B, address, policy)[1], 1)
+                    self.assertEqual((self.unidentified(policy), self.shared_problems(policy)), (([], 1), reused))
+
+    def test_match_saved_from_another_network_stays_whatever_the_holder_check_says(self):
+        # The same evidence in both orders. Reconciliation saves holders of any network, and only once.
+        for before in (True, False):
+            with self.subTest(recorded_before_the_earlier_run_was_applied=before):
+                policy = self.separate(f"saved-{before}")
+                guest = self.on_network(policy, name="guest")
+                pinged = self.ping(13, [(MAC_B, IP_PHONE)], policy=guest, scope="guest", apply=False)
+                first = self.passive(14, [("wlan0", PRIVATE_MAC, IP_PHONE)], policy=policy, apply=False)
+                for batch, reader in ((pinged, guest), (first, policy))[::1 if before else -1]:
+                    self.apply(batch, 15, reader)
+                self.passive(16, [("eth0", MAC_A, IP_A)], policy=policy)
+                saved = [self.owner(MAC_B, policy)] if before else []
+                self.assertEqual(self.conflicting(first, policy), {(PRIVATE_MAC, device) for device in saved})
+                for ended in (False, True):
+                    if ended:
+                        self.end_holding(MAC_B, IP_PHONE, policy)
+                    self.assertEqual(self.shared_problems(policy), {"unresolved_identities": 1} if before else {})
+                    self.assertEqual([item["candidate_device_ids"] for item in self.unidentified(policy)[0]],
+                                     [saved] * before)
+
+    def test_only_the_same_inspection_records_a_holder_against_an_inspected_host(self):
+        docker = "172.17.0.1"
+
+        def operator(policy):
+            with storage.Store(policy, writable=True) as store:
+                device = core.create_device(store, "Docker host", now=day(13))["device_id"]
+                interface = core.add_interface(store, device, "docker0", MAC_B, now=day(13))
+                core.add_address(store, interface, docker, 16, now=day(13))
+
+        def reused_alias(policy):
+            # The alias named B when it was inspected. Atlas has no command that forgets an alias.
+            self.ssh(13, interfaces=[("docker0", MAC_B, docker)], policy=policy)
+            with storage.Store(policy, writable=True) as store:
+                store.connection.execute("DELETE FROM aliases")
+        # case: (address of the earlier run, how B is recorded there, whether B then counts against A)
+        cases = {
+            # A ping says who has the address on that network, not on the networks of an inspected host.
+            "ping of a network": (IP_PHONE, lambda policy: self.ping(13, [(MAC_B, IP_PHONE)], policy=policy), False),
+            "operator, without a network": (docker, operator, False),
+            "same alias of another profile": (docker, lambda policy: self.ssh(
+                13, interfaces=[("docker0", MAC_B, docker)],
+                policy=replace(policy, home=policy.home / "other-profile")), False),
+            "same inspection": (docker, reused_alias, True)}
+        for name, (address, record, counts) in cases.items():
+            with self.subTest(case=name):
+                policy = self.separate(name.replace(" ", "-").replace(",", ""))
+                record(policy)
+                first = self.ssh(14, None, [("wlan0", PRIVATE_MAC, address)], policy=policy)
+                later = self.ssh(16, interfaces=[("eth0", MAC_A, IP_A)], policy=policy)
+                self.assertNotEqual(self.owner(MAC_A, policy), self.owner(MAC_B, policy))
+                # Reconciling an inspection saves no candidate for an address that another device holds.
+                self.assertEqual((self.conflicting(first, policy), self.conflicting(later, policy)), (set(), set()))
+                if counts:
+                    self.assertEqual(self.shared_problems(policy), {"unresolved_identities": 1})
+                    (host,), ordinary = self.unidentified(policy)
+                    self.assertEqual((host["subject"], host["observation_count"], host["candidate_device_ids"],
+                                      ordinary), ({"kind": "host", "value": "lab-router"}, 2, [], 0))
+                    self.assertEqual(self.explained(host, policy), (PRIVATE_MAC, first))
+                    self.end_holding(MAC_B, address, policy)
+                self.assertEqual((self.unidentified(policy), self.shared_problems(policy)), (([], 1), {}))
 
     def test_current_holder_counts_for_replaced_records_of_applied_runs_in_the_same_scope(self):
         """A reused Wi-Fi address: B holds an address that only one middle run had."""
@@ -728,6 +827,9 @@ class HealthTests(AtlasFixture):
                 middle = self.passive(16, [("eth0", MAC_A, IP_A), ("wlan0", OTHER_PRIVATE_MAC, IP_PHONE)],
                                       **{"policy": policy, **options(policy)})
                 last = self.passive(18, [("eth0", MAC_A, IP_A), ("wlan0", OTHER_PRIVATE_MAC, IP_D)], policy=policy)
+                # On another network with the same CIDR it is another address.
+                self.ping(18.5, [(MAC_B, IP_PHONE)], policy=self.on_network(policy, name="guest"), scope="guest")
+                self.assertEqual(self.unidentified(policy)[0], [])
                 self.ping(19, [(MAC_B, IP_PHONE)], policy=policy)
                 saved = [self.conflicting(batch, policy) for batch in (first, middle, last)]
                 self.assertEqual(saved, [set()] * 3)
@@ -749,6 +851,42 @@ class HealthTests(AtlasFixture):
         self.passive(18, [("eth0", MAC_A, IP_PHONE)], [(MAC_B, IP_B, "REACHABLE"), ("neighbor_0", IP_B, "STALE")])
         (neighbor,), ordinary = self.unidentified()
         self.assertEqual((neighbor["subject"], ordinary), ({"kind": "address", "value": IP_B}, 2))
+
+    def test_holder_check_does_not_compare_every_run_with_every_record_of_the_holder(self):
+        """A reused address: many runs of one host, and as many networks where another device has it."""
+        self.ping(13, [(MAC_B, IP_PHONE)])
+        assignment, _ = self.holding(MAC_B, IP_PHONE, self.policy)
+        connection = self.store.connection
+
+        def record(number, collector, network, kind, entity):
+            batch, value = f"{collector}-{number}", storage.encode({"address": IP_PHONE, "prefix_length": 32})
+            connection.execute("INSERT INTO batches VALUES (?,1,?,?,?,'network',?,'192.0.2.0/24',?,?,'complete')", (
+                batch, collector, collector, str(self.policy.home), network, stamp(14), stamp(14)))
+            connection.execute(
+                "INSERT INTO observations(id,batch_id,subject_kind,subject_anchor,entity_id,field,value_json,source,"
+                "confidence,observed_at,evidence_kind,qualified) VALUES (?,?,'address',?,?,'assignment',?,?,'observed',"
+                "?,?,1)", (batch, batch, storage.encode({"kind": "mac", "value": PRIVATE_MAC, "policy_context": None}),
+                           entity, value, collector, stamp(14), kind))
+            unresolved = [{"evidence_id": batch, "candidate_device_ids": []}] if entity is None else []
+            connection.execute("INSERT INTO applications VALUES (?,?,1,?,?)", (
+                batch, batch, stamp(14), storage.encode({"unresolved": unresolved})))
+
+        def work(numbers):
+            """Hundreds of SQLite instructions for one read, after adding these runs."""
+            with self.store.transaction():
+                for number in numbers:
+                    record(number, "local_passive", "lab", "local_interface", None)
+                    record(number, "ping", f"network-{number}", "ping_response", assignment)
+            ticks = []
+            connection.set_progress_handler(lambda: ticks.append(None), 100)
+            try:
+                row, = connection.execute(health._UNRESOLVED).fetchall()
+            finally:
+                connection.set_progress_handler(None, 0)
+            self.assertEqual((row["subject_type"], row["subject"]), ("host", "lab"))
+            return len(ticks)
+        small, large = work(range(200)), work(range(200, 400))
+        self.assertLess(large, 3 * small)
 
     def test_later_run_does_not_hide_an_earlier_run_of_several_devices(self):
         self.ping(12, [(MAC_A, IP_A), (MAC_B, IP_B)])
