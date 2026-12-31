@@ -885,7 +885,8 @@ class HealthTests(AtlasFixture):
                 connection.set_progress_handler(None, 0)
             self.assertEqual((row["subject_type"], row["subject"]), ("host", "lab"))
             return len(ticks)
-        small, large = work(range(200)), work(range(200, 400))
+        # Twice the history is about twice the work, not four times.
+        small, large = work(range(500)), work(range(500, 1000))
         self.assertLess(large, 3 * small)
 
     def test_later_run_does_not_hide_an_earlier_run_of_several_devices(self):

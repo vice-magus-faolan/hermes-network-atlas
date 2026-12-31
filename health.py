@@ -82,11 +82,17 @@ _LATEST_RUNS = """SELECT r.*,EXISTS (SELECT 1 FROM applications p WHERE p.batch_
 # A run whose own interfaces belong to several devices has no identified host.
 # A run with no attached interface at all takes the host of later applied runs of the same
 # profile and exact scope, if the host's own records in all these runs name no other device.
-# A record names the device it is attached to, each candidate saved when it was applied, and
-# every device that holds its MAC or address now, whether the record itself is attached or not.
-# Only an attached record proves a host; the others can only contradict it. An ended assignment
-# is no longer held. Replaced records still count as evidence here, though not as findings.
+# A record names the device it is attached to, each candidate saved when it was applied, every
+# device that has its MAC now, and every device that holds its address now in the record's scope,
+# whether the record itself is attached or not. Only an attached record proves a host; the others
+# can only contradict it. Addresses repeat between networks, so a holder counts only if its open
+# assignment has an attached observation from the record's own profile, network and CIDR, or SSH
+# alias: identification.SAME_SCOPE. An assignment without a recorded scope never matches.
+# Saved candidates are not scoped: reconciliation chose them from every network at that time.
+# Replaced records still count as evidence here, though not as findings.
 # Later means collected later: a backlog is reconciled newest first.
+# Holders are listed once per scope. Checking them for each own record instead would read all
+# evidence of a reused address again for every run that had it.
 # A candidate field that is no list becomes text that is no JSON, so reading it fails.
 # Saved candidates find their record by its ID. Joined to every own record instead, SQLite
 # would scan all of them again for each one.
@@ -95,17 +101,26 @@ _UNRESOLVED = """WITH saved AS (
       MIN(CASE COALESCE(json_type(e.value,'$.candidate_device_ids'),'null') WHEN 'null' THEN '[]'
         WHEN 'array' THEN json_extract(e.value,'$.candidate_device_ids') ELSE 'invalid' END) AS candidates
     FROM applications p,json_each(p.result_json,'$.unresolved') e GROUP BY 1),
+  holders AS MATERIALIZED (
+    SELECT DISTINCT a.address,i.device_id,b.policy_context,b.scope_kind,b.scope_name,b.scope_value
+    FROM addresses a JOIN interfaces i ON i.id=a.interface_id
+      JOIN observations e ON e.subject_kind='address' AND e.entity_id=a.id JOIN batches b ON b.id=e.batch_id
+    WHERE a.ended_at IS NULL),
   named AS (
     SELECT o.batch_id,d.id AS device_id,d.id IS COALESCE(i.device_id,o.entity_id) AS attached
     FROM observations o JOIN applications p ON p.batch_id=o.batch_id
       LEFT JOIN addresses a ON o.subject_kind='address' AND a.id=o.entity_id
       LEFT JOIN interfaces i ON i.id=COALESCE(a.interface_id,o.entity_id)
       CROSS JOIN devices d ON d.id IN (SELECT COALESCE(i.device_id,o.entity_id)
-        UNION ALL SELECT device_id FROM interfaces WHERE mac_address=json_extract(o.subject_anchor,'$.value')
-        UNION ALL SELECT h.device_id FROM addresses n JOIN interfaces h ON h.id=n.interface_id
-          WHERE n.address=json_extract(o.value_json,'$.address') AND n.ended_at IS NULL)
+        UNION ALL SELECT device_id FROM interfaces WHERE mac_address=json_extract(o.subject_anchor,'$.value'))
     WHERE o.subject_kind IN ('device','interface','address')
       AND o.evidence_kind IN ('ssh_response','local_interface')
+    UNION ALL
+    SELECT o.batch_id,h.device_id,0
+    FROM observations o JOIN applications p ON p.batch_id=o.batch_id JOIN batches b ON b.id=o.batch_id
+      CROSS JOIN holders h ON h.address=json_extract(o.value_json,'$.address') AND h.policy_context=b.policy_context
+        AND h.scope_kind=b.scope_kind AND h.scope_name=b.scope_name AND h.scope_value=b.scope_value
+    WHERE o.subject_kind='address' AND o.evidence_kind IN ('ssh_response','local_interface')
     UNION ALL
     SELECT o.batch_id,d.id,0 FROM saved s CROSS JOIN observations o ON o.id=s.evidence_id
       CROSS JOIN devices d ON d.id IN (SELECT value FROM json_each(s.candidates))
