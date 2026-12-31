@@ -13,7 +13,7 @@ import json
 import time
 
 from .config import Policy
-from .errors import BoundsError, RequestError
+from .errors import BoundsError, ReceiptError, RequestError
 from .facts import ORIGINAL_EVIDENCE_COLUMNS, checked_evidence
 from .identification import identify
 from .storage import Store, response_json, timestamp
@@ -44,7 +44,10 @@ def _application(store: Store, batch: str, cache: dict) -> dict | None:
         return None
     if len(row["result_json"].encode("utf-8")) > maximum:
         raise BoundsError("stored application exceeds configured byte bound")
-    result = json.loads(row["result_json"])
+    try:
+        result = json.loads(row["result_json"])
+    except (ValueError, RecursionError) as error:
+        raise ReceiptError(batch) from error
     validate_application(store, result, batch)
     reasons = {}
     for entry in result.get("unresolved", []):

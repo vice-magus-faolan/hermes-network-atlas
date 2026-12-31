@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from .errors import BoundsError
+from .errors import BoundsError, ReceiptError
 from .facts import ORIGINAL_EVIDENCE_COLUMNS, checked_evidence
 from .storage import Store, encode
 
@@ -26,17 +26,17 @@ def original_rows(store: Store, batch_id: str) -> list:
     return rows
 
 
-def validate_entry(entry: object, *, evidence_required: bool = True) -> None:
+def validate_entry(entry: object, batch_id: str, *, evidence_required: bool = True) -> None:
     """Validate one saved diagnostic; some conflict records have no evidence ID."""
     if not isinstance(entry, dict):
-        raise ValueError("invalid stored application")
+        raise ReceiptError(batch_id)
     if evidence_required or "evidence_id" in entry:
         if not isinstance(entry.get("evidence_id"), str):
-            raise ValueError("invalid stored application")
+            raise ReceiptError(batch_id)
     candidates = entry.get("candidate_device_ids", [])
     if (not isinstance(entry.get("reason"), str) or not isinstance(candidates, list)
             or any(not isinstance(candidate, str) for candidate in candidates)):
-        raise ValueError("invalid stored application")
+        raise ReceiptError(batch_id)
 
 
 def validate_application(store: Store, result: object, batch_id: str) -> None:
@@ -44,24 +44,26 @@ def validate_application(store: Store, result: object, batch_id: str) -> None:
 
     Indexed ID lookups avoid loading a whole batch for a paginated detail read;
     the receipt byte ceiling and operation deadline still bound validation work.
+    An invalid receipt is reported for its own run, which lineage can reach from
+    another one. An expired deadline is not, since it says nothing about the receipt.
     """
     if not isinstance(result, dict) or result.get("batch_id", batch_id) != batch_id:
-        raise ValueError("invalid stored application")
+        raise ReceiptError(batch_id)
     checked = set()
     for name in ("unresolved", "conflicting"):
         entries = result.get(name, [])
         if not isinstance(entries, list):
-            raise ValueError("invalid stored application")
+            raise ReceiptError(batch_id)
         for entry in entries:
             store.check_deadline()
-            validate_entry(entry, evidence_required=name == "unresolved")
+            validate_entry(entry, batch_id, evidence_required=name == "unresolved")
             evidence_id = entry.get("evidence_id")
             if evidence_id is None or evidence_id in checked:
                 continue
             if store.connection.execute(
                     "SELECT 1 FROM observations WHERE id=? AND batch_id=? AND entity_id IS NULL",
                     (evidence_id, batch_id)).fetchone() is None:
-                raise ValueError("invalid stored application evidence membership")
+                raise ReceiptError(batch_id)
             checked.add(evidence_id)
 
 

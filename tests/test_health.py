@@ -658,13 +658,15 @@ class HealthTests(AtlasFixture):
             core.end_address(store, assignment, now=day(19))
 
     def test_other_current_holder_keeps_the_earlier_host_unresolved(self):
-        def share_mac(policy):
+        def share_mac(policy, retired):
             with storage.Store(policy, writable=True) as store:
                 device = core.create_device(store, "Second", now=day(17))["device_id"]
                 core.add_interface(store, device, "eth0", MAC_A, now=day(17))
+                store.connection.execute("UPDATE devices SET retired=? WHERE id=?", (retired, device))
         # case: (address that a ping records for B, whether before the earlier run is applied, other finding)
         cases = {
             "MAC of the later run": (None, False, {"mac_conflicts": 1}),
+            "MAC of the later run, on a retired device": (None, False, {"mac_conflicts": 1}),
             "address of the later run": (IP_A, False, {"address_conflicts": 1}),
             "address of the earlier run, applied before it": (IP_PHONE, True, {}),
             "address of the earlier run, applied after it": (IP_PHONE, False, {})}
@@ -681,7 +683,7 @@ class HealthTests(AtlasFixture):
                     self.apply(pinged, 17, policy)
                 elif not address:
                     self.assertEqual(self.unidentified(policy), ([], 1))
-                    share_mac(policy)
+                    share_mac(policy, "retired" in name)
                 saved = {(PRIVATE_MAC, self.owner(MAC_B, policy))} if before else set()
                 self.assertEqual((self.conflicting(first, policy), self.conflicting(later, policy)), (saved, set()))
 

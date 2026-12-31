@@ -15,11 +15,12 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
+import sqlite3
 import time
 
 from .batches import reconciliation_scopes
 from .config import Policy
-from .errors import BoundsError
+from .errors import BoundsError, ReceiptError
 from .facts import DEVICE_HISTORY, evidence, freshness, history_page, selection_cte
 from .storage import Store, encode, response_json, timestamp
 from .unresolved import read_evidence
@@ -81,24 +82,34 @@ _LATEST_RUNS = """SELECT r.*,EXISTS (SELECT 1 FROM applications p WHERE p.batch_
 # A run whose own interfaces belong to several devices has no identified host.
 # A run with no attached interface at all takes the host of later applied runs of the same
 # profile and exact scope, if the host's own records in all these runs name no other device.
-# A record names the device it is attached to, or each device that it matched but could not be
-# tied to. Only an attached record proves a host. Replaced records still count as evidence
-# here, though not as findings. Later means collected later: a backlog is reconciled newest first.
+# A record names the device it is attached to, each candidate saved when it was applied, and
+# every device that holds its MAC or address now, whether the record itself is attached or not.
+# Only an attached record proves a host; the others can only contradict it. An ended assignment
+# is no longer held. Replaced records still count as evidence here, though not as findings.
+# Later means collected later: a backlog is reconciled newest first.
+# A candidate field that is no list becomes text that is no JSON, so reading it fails.
+# Saved candidates find their record by its ID. Joined to every own record instead, SQLite
+# would scan all of them again for each one.
 _UNRESOLVED = """WITH saved AS (
     SELECT json_extract(e.value,'$.evidence_id') AS evidence_id,
-      MIN(COALESCE(json_extract(e.value,'$.candidate_device_ids'),'[]')) AS candidates
+      MIN(CASE COALESCE(json_type(e.value,'$.candidate_device_ids'),'null') WHEN 'null' THEN '[]'
+        WHEN 'array' THEN json_extract(e.value,'$.candidate_device_ids') ELSE 'invalid' END) AS candidates
     FROM applications p,json_each(p.result_json,'$.unresolved') e GROUP BY 1),
   named AS (
-    SELECT c.batch_id,COALESCE(i.device_id,c.entity_id) AS device_id,1 AS attached
-    FROM observations c LEFT JOIN addresses a ON c.subject_kind='address' AND a.id=c.entity_id
-      LEFT JOIN interfaces i ON i.id=COALESCE(a.interface_id,c.entity_id)
-    WHERE c.batch_id IS NOT NULL AND c.entity_id IS NOT NULL AND c.subject_kind IN ('device','interface','address')
-      AND c.evidence_kind IN ('ssh_response','local_interface')
+    SELECT o.batch_id,d.id AS device_id,d.id IS COALESCE(i.device_id,o.entity_id) AS attached
+    FROM observations o JOIN applications p ON p.batch_id=o.batch_id
+      LEFT JOIN addresses a ON o.subject_kind='address' AND a.id=o.entity_id
+      LEFT JOIN interfaces i ON i.id=COALESCE(a.interface_id,o.entity_id)
+      CROSS JOIN devices d ON d.id IN (SELECT COALESCE(i.device_id,o.entity_id)
+        UNION ALL SELECT device_id FROM interfaces WHERE mac_address=json_extract(o.subject_anchor,'$.value')
+        UNION ALL SELECT h.device_id FROM addresses n JOIN interfaces h ON h.id=n.interface_id
+          WHERE n.address=json_extract(o.value_json,'$.address') AND n.ended_at IS NULL)
+    WHERE o.subject_kind IN ('device','interface','address')
+      AND o.evidence_kind IN ('ssh_response','local_interface')
     UNION ALL
     SELECT o.batch_id,d.id,0 FROM saved s CROSS JOIN observations o ON o.id=s.evidence_id
-      CROSS JOIN devices d ON d.id IN (SELECT value FROM json_each(s.candidates) UNION ALL
-        SELECT device_id FROM interfaces WHERE mac_address=json_extract(o.subject_anchor,'$.value'))
-    WHERE o.evidence_kind IN ('ssh_response','local_interface')),
+      CROSS JOIN devices d ON d.id IN (SELECT value FROM json_each(s.candidates))
+    WHERE s.candidates<>'[]' AND o.evidence_kind IN ('ssh_response','local_interface')),
   owners AS (
     SELECT batch_id,MIN(device_id) AS first_named,MAX(device_id) AS last_named,
       MIN(CASE WHEN attached THEN device_id END) AS lowest,MAX(CASE WHEN attached THEN device_id END) AS highest
@@ -143,6 +154,13 @@ _UNRESOLVED = """WITH saved AS (
     MAX(CASE WHEN position=1 THEN candidates END) AS candidates
   FROM numbered GROUP BY policy_context,scope_kind,scope_name,host_interface,subject_type,subject
   ORDER BY host_interface,on_record,direct DESC,latest_observed_at DESC,subject,evidence_id"""
+
+# The run whose saved receipt has a shape that _UNRESOLVED cannot read. Run only after a failure.
+_UNREADABLE_RECEIPT = """SELECT batch_id FROM applications WHERE CASE WHEN NOT json_valid(result_json) THEN 1
+    ELSE EXISTS (SELECT 1 FROM json_each(result_json,'$.unresolved') e WHERE CASE e.type WHEN 'text' THEN 1
+      WHEN 'object' THEN COALESCE(json_type(e.value,'$.candidate_device_ids'),'null') NOT IN ('array','null')
+      ELSE 0 END) END
+  ORDER BY rowid LIMIT 1"""
 
 
 def _slice(rows: Iterable, start: int, limit: int) -> tuple[list, int]:
@@ -389,7 +407,26 @@ def _identity_query(read: _Read, original) -> dict | None:
     return read.offer({"view": "unresolved", "evidence_id": original["id"]}) or read.offer(summary)
 
 
+def _unreadable_receipt(read: _Read) -> str | None:
+    """The run to name after a failed read, or None if no receipt explains it or no time is left."""
+    try:
+        return next((row["batch_id"] for row in read.rows(_UNREADABLE_RECEIPT)), None)
+    except (sqlite3.Error, ValueError):
+        return None
+
+
 def _unresolved(read: _Read) -> dict:
+    """Report unidentified evidence; if a saved receipt makes that fail, say whose it is."""
+    try:
+        return _unidentified(read)
+    except (sqlite3.OperationalError, json.JSONDecodeError) as error:
+        batch = _unreadable_receipt(read)
+        if batch is None:
+            raise
+        raise ReceiptError(batch) from error
+
+
+def _unidentified(read: _Read) -> dict:
     """Count what is still unidentified now, separately from ordinary unstable host interfaces."""
     tally: dict[str, int] = dict.fromkeys(("directly_observed_count", "cached_only_count", "stale_evidence_count",
                                            "address_on_record_count", "ordinary_host_interface_count"), 0)
