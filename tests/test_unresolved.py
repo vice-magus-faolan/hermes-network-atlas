@@ -599,7 +599,8 @@ class UnresolvedEvidenceTests(unittest.TestCase):
                     self.rows(batch_id=batch)
                 answer = json.loads(fixture_handlers(self.home).query({"view": "unresolved", "batch_id": batch}))
                 self.assertEqual(answer, {
-                    "error": "atlas state or bounds: operation failed; check stored evidence and configured limits",
+                    "error": f"atlas state: the saved reconciliation receipt of batch_id {batch} is invalid; "
+                             "check that run",
                     "applied": False,
                 })
                 self.assertEqual(self.snapshot(), before)
@@ -627,7 +628,8 @@ class UnresolvedEvidenceTests(unittest.TestCase):
                         (handler.query, {"view": "unresolved", "batch_id": batch, "summary": True}),
                         (handler.query, {"view": "unresolved", "batch_id": batch})):
                     self.assertEqual(json.loads(action(params)), {
-                        "error": "atlas state or bounds: operation failed; check stored evidence and configured limits",
+                        "error": f"atlas state: the saved reconciliation receipt of batch_id {batch} is invalid; "
+                                 "check that run",
                         "applied": False,
                     })
                 self.assertEqual(self.snapshot(), before)
