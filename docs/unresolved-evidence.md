@@ -410,7 +410,9 @@ original evidence pagination remains independent of that summary row ceiling.
 Saved unresolved entries require string evidence_id/reason and an optional list
 of string candidate_device_ids; every referenced ID must belong to an original
 observation in that application batch. Malformed/foreign/missing entries fail with
-a controlled public error, including replay, original reads and subsequent lineage.
+a controlled public error, including replay, original reads and subsequent lineage. It names
+the run whose receipt is invalid, which through lineage can be a later run than the one you
+asked for, and never repeats what the receipt contains.
 Conflict records may omit evidence_id; any supplied ID has the same membership
 requirement. No receipt is
 rewritten or repaired by reading it.

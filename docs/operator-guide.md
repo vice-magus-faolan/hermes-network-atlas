@@ -646,8 +646,21 @@ refuse: for example, the record is too far beyond `limits.page_offset`, the run 
 records or candidates than `limits.observations`, or the answer or a saved receipt it
 needs is larger than `limits.output_bytes`. The example still cites the record or run;
 raise the limit to open it. Only `view=status`, offered for a scope without a run, is not
-checked first. Invalid stored evidence is not a limit: if a checked query meets it, the
-whole report returns an error.
+checked first.
+
+Invalid stored evidence is not a limit: if the report meets it, the whole report returns an
+error. If a saved reconciliation receipt is invalid, the error names its run:
+
+```json
+{"applied": false, "error": "atlas state: the saved reconciliation receipt of batch_id BATCH_ID is invalid; check that run"}
+```
+
+This can be a later run than the one an example is about, because a summary also reads the
+latest receipt with the same MAC or alias. `view=unresolved` with that `batch_id` refuses in
+the same way. Device and history queries do not read receipts and still answer. Atlas never
+rewrites a receipt. Compare the store with a verified backup before you decide to restore
+one. Without a run in the error, the cause is something else, or the run's ID is not one
+that Atlas generated.
 
 `shared_history` covers every record in the selected store, whichever profile
 collected it:
@@ -710,11 +723,20 @@ Limits:
   with a private MAC, also counts as one unresolved host. It stops counting when a run
   collected later identifies the host. That run must be reconciled and come from the same
   profile and the same network and CIDR, or SSH alias. All such later runs must name the
-  same single device. The host's own interfaces and addresses, in the earlier run and in
-  every later reconciled run of that scope, must not match another device, even if a newer
-  record has since replaced the match. Cached neighbors do not matter here. The earlier
-  run's interfaces then count as ordinary host interfaces. This changes only the count: the
-  records stay stored and unlinked, and `view=unresolved` still shows their saved outcome.
+  same single device, and nothing may point to another one. Atlas checks every own
+  interface and address of the host, in the earlier run and in every later reconciled run
+  of that scope, even if a newer record has since replaced it. No other device, also no
+  retired one, may hold that MAC or address now or have been saved as a match when the run
+  was reconciled. A match alone never identifies the host. Cached neighbors and ended
+  address assignments do not matter here. The earlier run's interfaces then count as
+  ordinary host interfaces. This changes only the count: the records stay stored and
+  unlinked, and `view=unresolved` still shows their saved outcome.
+- Reused Wi-Fi addresses can therefore keep a host unresolved. For example, a laptop had
+  `192.0.2.70` on Monday and was identified at the dock on Tuesday. On Wednesday a ping run
+  records a printer at `192.0.2.70`. Monday's run counts as an unresolved host again, and
+  later clean runs do not change that. It is a valid outcome. If the printer no longer has
+  the address, end that assignment with `end-address`. A match that was already saved when
+  the run was reconciled stays.
 - The usual ping run is stored as `partial`, because network and broadcast addresses are
   never checked. If nothing else is missing, its state is `current_except_excluded`,
   which is not a finding.
@@ -723,9 +745,13 @@ Limits:
 - Conflicts between retired devices only, and fields of a retired device, are left out.
 - Next hops of SSH routes, doubts about a device's links and TCP/UDP endpoint results
   are not included; `not_included` names their views.
-- Work grows with stored history. An exceeded operation deadline or a response over
-  `limits.output_bytes` refuses instead of returning a partial answer. A smaller `limit`
-  helps with the byte limit.
+- Work grows with stored history. Most of it is checking the offered run summaries: one for
+  each scope or run shown. A summary looks up later evidence for each record of its run
+  among all stored records of the same kind, so the time grows with the number of scopes
+  shown, the size of their runs and the size of the store.
+- `limits.operation_timeout_seconds` covers the whole report. An exceeded deadline or a
+  response over `limits.output_bytes` refuses instead of returning a partial answer. A
+  smaller `limit` shows fewer examples, which helps with both.
 - An `evidence_query` is chosen for the records stored at that moment. Evidence added
   later can shift a history page, so compare the returned `id`, or ask again.
 - No finding means that none is recorded, not that the network is healthy.

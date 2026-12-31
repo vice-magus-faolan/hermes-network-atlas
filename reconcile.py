@@ -18,7 +18,7 @@ import time
 
 from .batches import _scope, reconciliation_query
 from .config import NAME_PATTERN, Policy
-from .errors import RequestError
+from .errors import ReceiptError, RequestError
 from .core import _positive
 from .facts import freshness, selected_facts
 from .identity import mac_address
@@ -92,7 +92,10 @@ def reconcile(policy: Policy, params: object, *, now: datetime | None = None) ->
         previous = store.connection.execute(
             "SELECT result_json FROM applications WHERE batch_id=?", (batch["id"],)).fetchone()
         if previous is not None:
-            result = json.loads(previous[0])
+            try:
+                result = json.loads(previous[0])
+            except (ValueError, RecursionError) as error:
+                raise ReceiptError(batch["id"]) from error
             response_json(result, policy.limits.output_bytes)
             result = reconciliation_reply(store, batch["id"], result)
             response_json(result, policy.limits.output_bytes)
