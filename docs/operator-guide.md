@@ -725,18 +725,37 @@ Limits:
   profile and the same network and CIDR, or SSH alias. All such later runs must name the
   same single device, and nothing may point to another one. Atlas checks every own
   interface and address of the host, in the earlier run and in every later reconciled run
-  of that scope, even if a newer record has since replaced it. No other device, also no
-  retired one, may hold that MAC or address now or have been saved as a match when the run
-  was reconciled. A match alone never identifies the host. Cached neighbors and ended
-  address assignments do not matter here. The earlier run's interfaces then count as
-  ordinary host interfaces. This changes only the count: the records stay stored and
-  unlinked, and `view=unresolved` still shows their saved outcome.
-- Reused Wi-Fi addresses can therefore keep a host unresolved. For example, a laptop had
-  `192.0.2.70` on Monday and was identified at the dock on Tuesday. On Wednesday a ping run
-  records a printer at `192.0.2.70`. Monday's run counts as an unresolved host again, and
-  later clean runs do not change that. It is a valid outcome. If the printer no longer has
-  the address, end that assignment with `end-address`. A match that was already saved when
-  the run was reconciled stays.
+  of that scope, even if a newer record has since replaced it. Such a record points to
+  another device, even a retired one, if that device:
+  - has that MAC now, on any network;
+  - holds that address now, and evidence attached to that same assignment comes from the
+    run's own scope: the same profile, network name and CIDR, or the same SSH alias; or
+  - was saved as a match when the run was reconciled.
+
+  A match alone never identifies the host. Cached neighbors of the host and ended address
+  assignments do not matter here. The earlier run's interfaces then count as ordinary host
+  interfaces. This changes only the count: the records stay stored and unlinked, and
+  `view=unresolved` still shows their saved outcome.
+- The same address on another network is normal and does not count against a host. That
+  includes another network name with the same CIDR, a changed CIDR, another profile's
+  network, and an address recorded with the operator's address command, which has no
+  network. A ping run counts for passive runs on its network, but never for an inspected
+  host: Docker's `172.17.0.1` on one machine says nothing about the next. If one assignment
+  has evidence from several networks, one observation from the run's own scope is enough.
+- An address reused on the same network can keep a host unresolved. For example, a laptop
+  had `192.0.2.70` on the Wi-Fi network `lab` on Monday and was identified at the dock, also
+  on `lab`, on Tuesday. On Wednesday a ping run of `lab` records a printer at `192.0.2.70`.
+  Monday's run counts as an unresolved host again, and later clean runs do not change that.
+  It is a valid outcome. Had the ping run been on `guest`, it would change nothing.
+- Do not end an assignment to lower this count. Reuse is legitimate, and one assignment can
+  cover several networks. Atlas never ends an old assignment by itself, so a device that
+  has moved on still holds its address here. Use `end-address` only if you know that the
+  device no longer has the address on any network.
+- A match saved when a run was reconciled stays, even after the assignment has ended. For a
+  passive run, reconciliation saves every device that held the address at that time, on any
+  network. The order can therefore matter: a printer on `guest` that was recorded before
+  Monday's run was reconciled keeps that run unresolved, but one recorded afterwards does
+  not. Atlas does not rewrite saved outcomes.
 - The usual ping run is stored as `partial`, because network and broadcast addresses are
   never checked. If nothing else is missing, its state is `current_except_excluded`,
   which is not a finding.

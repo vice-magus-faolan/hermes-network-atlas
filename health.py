@@ -82,11 +82,18 @@ _LATEST_RUNS = """SELECT r.*,EXISTS (SELECT 1 FROM applications p WHERE p.batch_
 # A run whose own interfaces belong to several devices has no identified host.
 # A run with no attached interface at all takes the host of later applied runs of the same
 # profile and exact scope, if the host's own records in all these runs name no other device.
-# A record names the device it is attached to, each candidate saved when it was applied, and
-# every device that holds its MAC or address now, whether the record itself is attached or not.
-# Only an attached record proves a host; the others can only contradict it. An ended assignment
-# is no longer held. Replaced records still count as evidence here, though not as findings.
+# A record names the device it is attached to, each candidate saved when it was applied, every
+# device that has its MAC now, and every device that holds its address now in the record's scope,
+# whether the record itself is attached or not. Only an attached record proves a host; the others
+# can only contradict it. Addresses repeat between networks, so a holder counts only if its open
+# assignment has an attached observation from the record's own profile, network and CIDR, or SSH
+# alias: identification.SAME_SCOPE. An assignment without a recorded scope never matches.
+# Saved candidates are not scoped: reconciliation chose them from every network at that time.
+# Replaced records still count as evidence here, though not as findings.
 # Later means collected later: a backlog is reconciled newest first.
+# The scopes of all assignments are one set, which SQLite builds once and then looks up; +n.id
+# keeps it from walking the set instead. An EXISTS would read all evidence of a reused address
+# again for every run that had it.
 # A candidate field that is no list becomes text that is no JSON, so reading it fails.
 # Saved candidates find their record by its ID. Joined to every own record instead, SQLite
 # would scan all of them again for each one.
@@ -97,13 +104,17 @@ _UNRESOLVED = """WITH saved AS (
     FROM applications p,json_each(p.result_json,'$.unresolved') e GROUP BY 1),
   named AS (
     SELECT o.batch_id,d.id AS device_id,d.id IS COALESCE(i.device_id,o.entity_id) AS attached
-    FROM observations o JOIN applications p ON p.batch_id=o.batch_id
+    FROM observations o JOIN applications p ON p.batch_id=o.batch_id JOIN batches b ON b.id=o.batch_id
       LEFT JOIN addresses a ON o.subject_kind='address' AND a.id=o.entity_id
       LEFT JOIN interfaces i ON i.id=COALESCE(a.interface_id,o.entity_id)
       CROSS JOIN devices d ON d.id IN (SELECT COALESCE(i.device_id,o.entity_id)
         UNION ALL SELECT device_id FROM interfaces WHERE mac_address=json_extract(o.subject_anchor,'$.value')
         UNION ALL SELECT h.device_id FROM addresses n JOIN interfaces h ON h.id=n.interface_id
-          WHERE n.address=json_extract(o.value_json,'$.address') AND n.ended_at IS NULL)
+          WHERE n.address=json_extract(o.value_json,'$.address') AND n.ended_at IS NULL
+            AND (+n.id,b.policy_context,b.scope_kind,b.scope_name,b.scope_value) IN (
+              SELECT e.entity_id,r.policy_context,r.scope_kind,r.scope_name,r.scope_value
+              FROM observations e JOIN batches r ON r.id=e.batch_id
+              WHERE e.subject_kind='address' AND e.entity_id IS NOT NULL))
     WHERE o.subject_kind IN ('device','interface','address')
       AND o.evidence_kind IN ('ssh_response','local_interface')
     UNION ALL
