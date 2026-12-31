@@ -635,6 +635,29 @@ class UnresolvedEvidenceTests(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
         self.assertNotIn("error", json.loads(handler.reconcile({"batch_id": healthy})))
 
+    def assert_unparsable_replay_names_run(self, receipt):
+        healthy = self.batch([self.observation()])
+        self.apply(healthy)
+        batch = self.batch([self.observation()])
+        with self.store.transaction():
+            self.store.connection.execute("INSERT INTO applications VALUES (?,?,?,?,?)",
+                ("receipt-" + batch, batch, 1, storage.timestamp(NOW), receipt))
+        before = self.snapshot()
+        handler = fixture_handlers(self.home)
+        # The whole answer is compared, so nothing from the receipt can be in it.
+        self.assertEqual(json.loads(handler.reconcile({"batch_id": batch})), {
+            "error": f"atlas state: the saved reconciliation receipt of batch_id {batch} is invalid; check that run",
+            "applied": False,
+        })
+        self.assertNotIn("error", json.loads(handler.reconcile({"batch_id": healthy})))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_saved_replay_names_the_run_of_a_receipt_that_is_not_json(self):
+        self.assert_unparsable_replay_names_run('{"secret')
+
+    def test_saved_replay_names_the_run_of_a_receipt_nested_too_deeply_to_parse(self):
+        self.assert_unparsable_replay_names_run("[" * 200_000)
+
     def test_saved_replay_lowered_observation_and_byte_limits_refuse_without_mutation(self):
         batch = self.batch([self.observation() for _ in range(7)])
         applied = self.apply(batch)
