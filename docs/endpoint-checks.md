@@ -141,7 +141,9 @@ same request would check, without network contact and without saving anything. F
 
 The 4 excluded pairs are the network and broadcast addresses. They are recorded, not
 contacted. Receipts and continuation previews also show `selected_ports`, unless a low
-`limits.output_bytes` leaves no room for it.
+`limits.output_bytes` leaves no room for it. A plan that does not fit that limit is
+refused, never cut short. A check also needs room for its recovery receipt, so a low
+limit can allow the plan and still refuse the check before any contact.
 
 Atlas refuses the request before any contact or saved record if a list is empty or
 invalid, a port appears twice, an option is repeated, ports and a group are given

@@ -239,9 +239,11 @@ def check(policy: Policy, params: object) -> dict:
         raise RequestError(f'{key}: stable configured network name or batch ID required')
     deadline = time.monotonic() + policy.limits.operation_timeout_seconds
     # Ensure even a post-commit failure receipt can be emitted before any effects.
-    response_json({**_receipt('0' * 36), 'stage': 'projection', 'completion': 'complete',
-                   'error': longest_recovery_error(policy)},
-                  policy.limits.output_bytes)
+    # A plan has no effects to recover from; its caller bounds the plan itself.
+    if params.get('plan_only') is not True:
+        response_json({**_receipt('0' * 36), 'stage': 'projection', 'completion': 'complete',
+                       'error': longest_recovery_error(policy)},
+                      policy.limits.output_bytes)
     if key == 'network':
         plan_only = params.get('plan_only', False)
         if type(plan_only) is not bool:
