@@ -168,6 +168,60 @@ class EndpointSelectionTests(unittest.TestCase):
                          {'tcp': [22, 8006], 'udp': []})
         self.assertEqual(list(self.home.rglob('*.sqlite3')), [])
 
+    def test_a_plan_needs_room_for_its_own_answer_but_effects_need_room_for_recovery(self):
+        ceiling = config.Limits().output_bytes
+        request = {'network': 'lab', 'group': 'ssh'}
+        plan = self.without_contact({**request, 'plan_only': True})
+        needed = len(storage.response_json(plan, ceiling))
+        recovery = len(storage.response_json({
+            **endpoints._receipt('0' * 36), 'stage': 'projection', 'completion': 'complete',
+            'error': endpoints.longest_recovery_error(self.policy())}, ceiling))
+        self.assertLess(needed, recovery - 1)
+        routes = (lambda: self.without_contact({**request, 'plan_only': True}),
+                  lambda: json.loads(self.handlers().command('check-endpoints lab --group ssh --plan-only')),
+                  lambda: self.cli(['check-endpoints', 'lab', '--group', 'ssh', '--plan-only']))
+        for limit in (needed - 1, needed, recovery - 1):
+            self.raw['limits'] = {'output_bytes': limit}
+            for index, route in enumerate(routes):
+                with self.subTest(limit=limit, route=index), \
+                        patch.object(transport.socket, 'socket', side_effect=AssertionError('plan contact')), \
+                        patch.object(endpoints, 'Scheduler', side_effect=AssertionError('plan collected')), \
+                        patch.object(endpoints, 'Store', side_effect=AssertionError('plan opened the store')):
+                    result = route()
+                    if limit >= needed:
+                        self.assertEqual(result, plan)
+                    else:
+                        self.assertTrue(result['error'].startswith('atlas state or bounds:'), result)
+                        self.assertNotIn('selected_ports', result)
+        self.assertIn('endpoint_ports', self.without_contact(
+            {'network': 'lab', 'tcp_ports': [443], 'plan_only': True})['error'])
+
+        def assert_effects_refused(*requests):
+            for limit in (needed, recovery - 1):
+                self.raw['limits'] = {'output_bytes': limit}
+                for params in requests:
+                    with self.subTest(limit=limit, params=params), \
+                            patch.object(endpoints, 'Scheduler', side_effect=AssertionError('collected')), \
+                            patch.object(continuation, 'Scheduler', side_effect=AssertionError('continued')):
+                        result = self.without_contact(params)
+                        self.assertTrue(result['error'].startswith('atlas state or bounds:'), result)
+                        self.assertFalse(result['persisted'])
+
+        assert_effects_refused(request, {**request, 'plan_only': False})
+        self.assertFalse(self.policy().database.exists())
+        # Resuming this batch would write its missing projection.
+        with patch.object(endpoints, '_project', side_effect=sqlite3.OperationalError('interrupted')):
+            self.raw['limits'] = {'operation_timeout_seconds': 2, 'host_timeout_seconds': 1}
+            pending = self.check(request, SyntheticSockets(lambda address, port: 'filtered'))[0]
+        self.assertTrue(pending['persisted'] and not pending['projected'], pending)
+        before = self.history()
+        assert_effects_refused(request, {'batch_id': pending['batch_id']})
+        self.assertEqual(self.history(), before)
+        saved = self.partial(request)[0]['batch_id']
+        before = self.history()
+        assert_effects_refused(*({key: saved} for key in RECOVERY_KEYS))
+        self.assertEqual(self.history(), before)
+
     def test_only_the_selected_grid_is_charged_and_an_oversized_default_is_never_truncated(self):
         del self.grant['defaults']
         self.grant['tcp_ports'] = [22, 2222, *range(8000, 8020)]
