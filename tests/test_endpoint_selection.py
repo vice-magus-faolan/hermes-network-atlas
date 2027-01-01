@@ -202,7 +202,8 @@ class EndpointSelectionTests(unittest.TestCase):
                  ({'tcp_ports': [4403]}, 'endpoint_ports'), ({'udp_ports': [7]}, 'endpoint_udp_ports'),
                  # Allowed for the other protocol only.
                  ({'tcp_ports': [21027]}, 'endpoint_ports'), ({'udp_ports': [22]}, 'endpoint_udp_ports'),
-                 ({'group': 'ssh', 'tcp_ports': [22]}, 'not both'), ({'group': 'sync', 'udp_ports': [21027]}, 'not both'),
+                 ({'group': 'ssh', 'tcp_ports': [22]}, 'not both'),
+                 ({'group': 'sync', 'udp_ports': [21027]}, 'not both'),
                  ({'group': 'PRIVATE'}, 'group:'), ({'group': ''}, 'group:'), ({'group': ['ssh']}, 'group:'),
                  ({'group': 'PRIVATE;id'}, 'group:'), ({'group': None}, 'group:'), ({'group': 'SSH'}, 'group:'),
                  # A group naming a port that is not allowed grants nothing, not even its allowed part.
@@ -237,7 +238,8 @@ class EndpointSelectionTests(unittest.TestCase):
                  (['--tcp-ports', '22-2222'], 'tcp_ports:'), (['--tcp-ports', '022'], 'tcp_ports:'),
                  (['--tcp-ports', '0'], 'tcp_ports:'), (['--tcp-ports', 'PRIVATE'], 'tcp_ports:'),
                  (['--tcp-ports', '22', '--tcp-ports', '2222'], 'once'), (['--udp-ports', 'ssh'], 'udp_ports:'),
-                 (['--group', 'ssh', '--group', 'smb'], 'once'), (['--group', 'ssh', '--udp-ports', '21027'], 'not both'),
+                 (['--group', 'ssh', '--group', 'smb'], 'once'),
+                 (['--group', 'ssh', '--udp-ports', '21027'], 'not both'),
                  (['--tcp-ports', '443'], 'endpoint_ports'), (['--group', 'PRIVATE'], 'group:'))
         with patch.object(transport.socket, 'socket', side_effect=AssertionError('unexpected contact')):
             for words, reason in cases:
@@ -405,7 +407,8 @@ class EndpointSelectionTests(unittest.TestCase):
                  'boolean port': changed(selected={'tcp': [True, 22, 2222], 'udp': []}),
                  'different grant': changed(allowed={'tcp': [22, 2222], 'udp': []}),
                  'extra field': changed(note='x'), 'wrong shape': storage.encode({'endpoint_selection': [22]}),
-                 'not json': 'endpoint_selection', 'whole grant': changed(selected=event['endpoint_selection']['allowed']),
+                 'not json': 'endpoint_selection',
+                 'whole grant': changed(selected=event['endpoint_selection']['allowed']),
                  'count': storage.encode({**event, 'probe_count': 511}),
                  'completion': storage.encode({**event, 'completion': 'complete'})}
         for name, text in texts.items():
@@ -427,6 +430,18 @@ class EndpointSelectionTests(unittest.TestCase):
         self.assertEqual(set(self.event(batch)), {'completion', 'probe_count'})
         self.tampered(batch, *drop_port)
         self.assert_refused(batch)
+
+    def test_showing_ports_never_makes_a_sufficient_byte_limit_insufficient(self):
+        # Continue builds this preview before it reserves work, so the limit matters there too.
+        params = {'preview_batch_id': self.partial({'network': 'lab', 'group': 'ssh'})[0]['batch_id']}
+        full = self.without_contact(params)
+        bare = {name: value for name, value in full.items() if name != 'selected_ports'}
+        self.assertNotEqual(full, bare)
+        exact = len(storage.response_json(full, config.Limits().output_bytes))
+        for limit, expected in ((exact, full), (exact - 1, bare)):
+            with self.subTest(limit=limit):
+                raw = {**self.raw, 'limits': {**self.raw['limits'], 'output_bytes': limit}}
+                self.assertEqual(self.without_contact(params, self.policy(raw)), expected)
 
     def test_batches_of_every_allowed_port_keep_their_format_and_meaning(self):
         defaults, groups = self.grant.pop('defaults'), self.grant.pop('groups')

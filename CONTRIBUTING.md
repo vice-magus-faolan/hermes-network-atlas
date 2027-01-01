@@ -66,8 +66,9 @@ This is a lint check, not a required formatter pass.
 The Docker entrypoint (`CMD` in `docker/validation.Dockerfile`) also enforces
 C901 at 15 for these files: `__init__.py`, `config.py`, `commands.py`,
 `tools.py`, `conversion.py`, `endpoints.py`, `endpoint_continuation.py`,
-`host_schedule.py`, `batches.py`, `storage.py`, `topology.py`, `query.py`,
-`reconcile.py`, `identification.py`, `connections.py` and `health.py`. CI also reports
+`endpoint_selection.py`, `host_schedule.py`, `batches.py`, `storage.py`,
+`topology.py`, `query.py`, `reconcile.py`, `identification.py`, `connections.py`
+and `health.py`. CI also reports
 findings above 10 for the same files without failing; the diagnostics are not exact scores.
 
 Prefer simple standard-library Python, small typed boundaries, and focused

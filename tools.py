@@ -18,10 +18,13 @@ from .storage import Store, response_json
 from .discovery import collect
 from .reconcile import reconcile
 from .inspection import collect as inspect_host
+from .endpoint_selection import from_words
 from .endpoints import check as check_endpoints
 
 COMMAND_USAGE = ("status|show <id>|map [text|markdown|mermaid]|discover <network> <passive|ping>|"
-                 "inspect <alias-or-id>|reconcile [batch-id]|check-endpoints <network>|"
+                 "inspect <alias-or-id>|reconcile [batch-id]|"
+                 "check-endpoints <network> [--tcp-ports <22,2222>] [--udp-ports <21027>] [--group <name>] "
+                 "[--plan-only]|"
                  "resume-endpoints <batch-id>|preview-endpoints <batch-id>|continue-endpoints <batch-id>|help")
 
 
@@ -172,6 +175,8 @@ class Handlers:
                          "preview-endpoints": "preview_batch_id", "continue-endpoints": "continue_batch_id"}
         if len(parts) == 2 and parts[0] in endpoint_keys:
             return self.check_endpoints({endpoint_keys[parts[0]]: parts[1]})
+        if len(parts) > 2 and parts[0] == "check-endpoints":
+            return self._selected_check(parts[1], parts[2:])
         if len(parts) == 2 and parts[0] == "inspect":
             return self.inspect({"target": parts[1]})
         if len(parts) == 3 and parts[0] == "discover":
@@ -179,3 +184,11 @@ class Handlers:
         if parts and parts[0] == "reconcile" and len(parts) <= 2:
             return self.reconcile({"batch_id": parts[1]} if len(parts) == 2 else {})
         return None
+
+    def _selected_check(self, network: str, words: list[str]) -> str | None:
+        """Refuse a malformed selection rather than check the defaults instead."""
+        try:
+            selection = from_words(words)
+        except RequestError as exc:
+            return json.dumps({"error": error_message(exc), "persisted": False, "applied": False})
+        return None if selection is None else self.check_endpoints({"network": network, **selection})

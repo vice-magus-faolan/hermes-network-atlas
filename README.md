@@ -211,6 +211,9 @@ matching local policy (the quick start enables only passive discovery).
   batch, then query or map the device. Example: `{"target":"lab-a"}`.
 - `network_check_endpoints` — collect and persist explicitly configured TCP/UDP evidence.
   Example: `{"network":"home"}`; no device or service identity is created.
+  To check only some allowed ports, add `"tcp_ports":[22,2222]`, `"udp_ports":[21027]` or
+  an operator-defined `"group":"ssh"`; `"plan_only":true` shows the ports without contact.
+  See [which ports a check uses](docs/endpoint-checks.md#which-ports-a-check-uses).
   For unfinished work, preview with `{"preview_batch_id":"BATCH_ID"}`, then
   explicitly make new subset checks with `{"continue_batch_id":"BATCH_ID"}`.
   [Continuation](docs/endpoint-checks.md#continue-unfinished-work--new-traffic) is

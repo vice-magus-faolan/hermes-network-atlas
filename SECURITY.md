@@ -28,7 +28,9 @@ at most four configured TCP host-discovery ports or 32 separately enabled TCP
 endpoint ports, up to 32 independently configured UDP ports, and Linux ICMP echo
 datagrams under existing permissions. UDP excludes 7, 19 and 4403; UDP enablement
 does not follow from TCP. `endpoints.enabled: false` disables both protocols,
-even with retained valid lists. The full endpoint address/protocol/port grid must fit the existing observation ceiling
+even with retained valid lists. Callers can name fewer of the allowed ports, or an
+operator-defined group of them; neither callers, groups nor defaults can add a port.
+The address/protocol/port grid in use must fit the existing observation ceiling
 before traffic; larger selections do not increase concurrency/rate or deadlines.
 There is no raw-socket/helper fallback, sudo or privilege grant.
 TCP checks send/read no application bytes; ICMP sends only an eight-byte header.

@@ -58,8 +58,32 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class PortSelection:
+    """Ports named for each protocol. Naming a port never allows it."""
+
+    tcp_ports: tuple[int, ...] = ()
+    udp_ports: tuple[int, ...] = ()
+
+    @property
+    def methods(self) -> tuple[tuple[str, int], ...]:
+        return tuple(('tcp', port) for port in self.tcp_ports) + tuple(('udp', port) for port in self.udp_ports)
+
+
+@dataclass(frozen=True)
+class EndpointGroup:
+    """Operator shorthand for ports, checked against the allowed lists on every use."""
+
+    name: str
+    ports: PortSelection
+
+
+@dataclass(frozen=True)
 class Network:
-    """One named canonical scope; IPv6 is passive-only."""
+    """One named canonical scope; IPv6 is passive-only.
+
+    endpoint_ports/endpoint_udp_ports are the grant. endpoint_defaults is what a
+    check without a selection uses; None keeps the original meaning, every allowed port.
+    """
 
     name: str
     cidr: str
@@ -70,12 +94,13 @@ class Network:
     endpoint_ports: tuple[int, ...] = ()
     allow_public: bool = False
     endpoint_udp_ports: tuple[int, ...] = ()
+    endpoint_defaults: PortSelection | None = None
+    endpoint_groups: tuple[EndpointGroup, ...] = ()
 
     @property
     def endpoint_methods(self) -> tuple[tuple[str, int], ...]:
         """One protocol-sensitive selection for admission, scheduling and recovery."""
-        return tuple(('tcp', port) for port in self.endpoint_ports) + tuple(
-            ('udp', port) for port in self.endpoint_udp_ports)
+        return PortSelection(self.endpoint_ports, self.endpoint_udp_ports).methods
 
 
 @dataclass(frozen=True)
@@ -172,21 +197,48 @@ def _tcp_ports(value: object, label: str = "network.discovery.tcp_ports", *,
     return tuple(sorted(ports))
 
 
-def _endpoint_settings(raw: object) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    endpoints = _object(raw, {"enabled", "tcp_ports", "udp_ports"}, "network.endpoints")
-    enabled = _bool(endpoints.get("enabled", False), "endpoints.enabled")
-    tcp = _tcp_ports(endpoints.get("tcp_ports", []), "network.endpoints.tcp_ports", ceiling=MAX_TCP_ENDPOINT_PORTS)
-
-    udp = endpoints.get("udp_ports", [])
-    label = "network.endpoints.udp_ports"
-    if type(udp) is not list or len(udp) > MAX_UDP_ENDPOINT_PORTS:
+def _udp_ports(value: object, label: str) -> tuple[int, ...]:
+    if type(value) is not list or len(value) > MAX_UDP_ENDPOINT_PORTS:
         raise ConfigError(f"{label}: list of at most 32 ports required")
-    udp = tuple(_integer(port, 65535, label) for port in udp)
-    if len(set(udp)) != len(udp) or EXCLUDED_UDP_PORTS.intersection(udp):
+    ports = tuple(_integer(port, 65535, label) for port in value)
+    if len(set(ports)) != len(ports) or EXCLUDED_UDP_PORTS.intersection(ports):
         raise ConfigError(f"{label}: ports must be distinct and must not include excluded ports 7, 19, 4403")
-    if enabled and not (tcp or udp):
+    return tuple(sorted(ports))
+
+
+def _port_lists(raw: Mapping, label: str) -> PortSelection:
+    return PortSelection(
+        _tcp_ports(raw.get("tcp_ports", []), label + ".tcp_ports", ceiling=MAX_TCP_ENDPOINT_PORTS),
+        _udp_ports(raw.get("udp_ports", []), label + ".udp_ports"))
+
+
+def _named_ports(raw: object, label: str) -> PortSelection:
+    """A default or group follows the grant's own port rules and must name something.
+
+    Whether its ports are allowed is decided on use, so that revoking one port
+    refuses the selections that name it, not every Atlas command.
+    """
+    ports = _port_lists(_object(raw, {"tcp_ports", "udp_ports"}, label), label)
+    if not ports.methods:
+        raise ConfigError(f"{label}: requires nonempty tcp_ports or udp_ports")
+    return ports
+
+
+def _endpoint_settings(raw: object) -> dict:
+    """Validate everything; return the Network fields in effect, none while disabled."""
+    label = "network.endpoints"
+    endpoints = _object(raw, {"enabled", "tcp_ports", "udp_ports", "defaults", "groups"}, label)
+    enabled = _bool(endpoints.get("enabled", False), "endpoints.enabled")
+    allowed = _port_lists(endpoints, label)
+    defaults = _named_ports(endpoints["defaults"], label + ".defaults") if "defaults" in endpoints else None
+    groups = tuple(EndpointGroup(name, _named_ports(item, f"{label}.groups.{name}"))
+                   for name, item in sorted(_entries(endpoints.get("groups", {}), label + ".groups").items()))
+    if not enabled:
+        return {}
+    if not allowed.methods:
         raise ConfigError("network.endpoints: enabled requires nonempty tcp_ports or udp_ports")
-    return (tcp, tuple(sorted(udp))) if enabled else ((), ())
+    return {"endpoint_ports": allowed.tcp_ports, "endpoint_udp_ports": allowed.udp_ports,
+            "endpoint_defaults": defaults, "endpoint_groups": groups}
 
 
 def _network(name: str, raw: object) -> Network:
@@ -204,10 +256,10 @@ def _network(name: str, raw: object) -> Network:
         raise ConfigError("network.discovery.icmp_echo: requires ping authorization")
     if ping and not (icmp_echo or ports):
         raise ConfigError("network.discovery.ping: requires icmp_echo or nonempty tcp_ports")
-    endpoint_ports, udp_ports = _endpoint_settings(data.get("endpoints", {}))
-    if (endpoint_ports or udp_ports) and network.version != 4:
+    endpoints = _endpoint_settings(data.get("endpoints", {}))
+    if endpoints and network.version != 4:
         raise ConfigError("network.endpoints: checks require an IPv4 cidr")
-    return Network(name, str(network), passive, ping, icmp_echo, ports, endpoint_ports, allow_public, udp_ports)
+    return Network(name, str(network), passive, ping, icmp_echo, ports, allow_public=allow_public, **endpoints)
 
 
 def active_scope_allowed(network: Network) -> bool:
@@ -221,6 +273,20 @@ def active_scope_allowed(network: Network) -> bool:
         scope.subnet_of(lan) for lan in LAN_SCOPES))
 
 
+def _raw_ports(ports: PortSelection) -> dict:
+    return {"tcp_ports": list(ports.tcp_ports), "udp_ports": list(ports.udp_ports)}
+
+
+def _raw_endpoints(network: Network) -> dict:
+    """The settings this snapshot stands for, so one validator covers both."""
+    raw = {"enabled": bool(network.endpoint_methods),
+           **_raw_ports(PortSelection(network.endpoint_ports, network.endpoint_udp_ports)),
+           "groups": {group.name: _raw_ports(group.ports) for group in network.endpoint_groups}}
+    if network.endpoint_defaults is not None:
+        raw["defaults"] = _raw_ports(network.endpoint_defaults)
+    return raw
+
+
 def validate_network(network: Network, *, active: bool = False) -> None:
     """Revalidate native snapshots before invocation, not just YAML at startup."""
     if type(network.tcp_ports) is not tuple or len(network.tcp_ports) > MAX_TCP_DISCOVERY_PORTS:
@@ -228,8 +294,7 @@ def validate_network(network: Network, *, active: bool = False) -> None:
     if type(network.endpoint_ports) is not tuple or type(network.endpoint_udp_ports) is not tuple:
         raise ConfigError("invalid immutable endpoint ports")
     _network(_name(network.name), {"cidr": network.cidr, "allow_public": network.allow_public,
-        "endpoints": {"enabled": bool(network.endpoint_methods), "tcp_ports": list(network.endpoint_ports),
-                      "udp_ports": list(network.endpoint_udp_ports)},
+        "endpoints": _raw_endpoints(network),
         "discovery": {
         "passive": network.passive, "ping": network.ping, "icmp_echo": network.icmp_echo,
         "tcp_ports": list(network.tcp_ports)}})

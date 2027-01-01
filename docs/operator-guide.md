@@ -259,6 +259,9 @@ render:
   must fit `limits.observations` before any traffic (at most 16 protocol/port pairs
   on a /24 with the hard 4096-record ceiling). For a standing mixed-protocol example
   and unchanged runtime budgets, see [endpoint policy](endpoint-checks.md#operator-policy).
+  These lists are what is allowed. Optional `endpoints.defaults` and `endpoints.groups`
+  name smaller sets of allowed ports for one check; only the ports that check uses count
+  against the limit. See [defaults and groups](endpoint-checks.md#allowed-ports-default-ports-and-groups).
 - SSH needs `ssh.enabled: true` and a host entry such as
   `lab-a: {alias: lab-a, inspect: true}` under `ssh.hosts`, referencing an existing
   OpenSSH alias. Stored knowledge or a previous success cannot grant access.

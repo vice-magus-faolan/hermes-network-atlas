@@ -6,7 +6,8 @@ Illustrative receipt for a two-address, two-port check:
 {"batch_id":"<returned-id>","persisted":true,"applied":true,"projected":true,
  "queryable":true,"stage":"queryable","collection_performed":true,
  "completion":"complete","observation_count":4,
- "state_counts":{"open":2,"closed":2,"no_response":0,"unavailable":0,"not_started":0}}
+ "state_counts":{"open":2,"closed":2,"no_response":0,"unavailable":0,"not_started":0},
+ "selected_ports":{"tcp":[22,2222],"udp":[]}}
 ```
 
 | Field | Meaning |
@@ -77,7 +78,91 @@ require a smaller list or scope. Invalid list errors name
 list whose grid is too large names `limits.observations`. No limit is raised
 automatically, and admission does not promise all endpoints will be checked.
 
-Callers select a configured name, never addresses, ports, commands or bounds.
+### Allowed ports, default ports and groups
+
+`tcp_ports` and `udp_ports` list what is **allowed**. By default a check uses all of
+them. Two optional settings let a check use fewer, without editing policy each time:
+
+```yaml
+    endpoints:
+      enabled: true
+      tcp_ports: [22, 445, 2222, 8006]   # allowed
+      udp_ports: [21027]                 # allowed
+      defaults:                          # used when a check names no ports
+        tcp_ports: [22, 8006]
+      groups:                            # names for ports people ask about together
+        ssh: {tcp_ports: [22, 2222]}
+        smb: {tcp_ports: [445]}
+        sync: {tcp_ports: [8006], udp_ports: [21027]}
+```
+
+- Without `defaults`, a check that names no ports uses every allowed port, as before.
+  With `defaults`, it uses exactly those ports: a protocol missing from `defaults`
+  is not checked.
+- A group is shorthand, not a grant. A group or default that names a port outside the
+  allowed lists is refused when someone uses it, and none of its ports are checked.
+  Other selections and stored queries keep working, so you can revoke a port first
+  and tidy the groups afterwards.
+- `defaults` and each group need at least one port and follow the same port rules,
+  including the excluded ports. A network can have up to 32 groups.
+- `configured_scopes` in `status` shows the allowed ports (`endpoint_ports`,
+  `endpoint_udp_ports`), `endpoint_defaults` (`null` means every allowed port) and
+  `endpoint_groups`.
+
+Atlas versions before this feature reject `defaults` and `groups` as unknown keys and
+then refuse the whole policy. Remove both before going back to an older version.
+
+### Which ports a check uses
+
+Name the ports by protocol, or name one group:
+
+```sh
+hermes network-atlas check-endpoints home --tcp-ports 22,2222
+hermes network-atlas check-endpoints home --group ssh
+hermes network-atlas check-endpoints home --udp-ports 21027
+hermes network-atlas check-endpoints home --group ssh --plan-only
+```
+
+The slash command takes the same options, for example
+`/network check-endpoints home --group ssh`. The model tool takes
+`{"network":"home","tcp_ports":[22,2222]}`, `{"network":"home","udp_ports":[21027]}`
+or `{"network":"home","group":"ssh"}`.
+
+Only the named ports are checked. Naming TCP ports never adds UDP, or the reverse;
+name both to check both. `--plan-only` (`"plan_only":true` for the tool) shows what the
+same request would check, without network contact and without saving anything. For
+`ssh` on the /24 above:
+
+```json
+{"network":"home","scope_value":"192.168.1.0/24","selected_ports":{"tcp":[22,2222],"udp":[]},
+ "eligible_count":508,"excluded_count":4,"observation_count":512,
+ "stage":"plan","collection_performed":false,"persisted":false}
+```
+
+The 4 excluded pairs are the network and broadcast addresses. They are recorded, not
+contacted. Receipts and continuation previews also show `selected_ports`, unless a low
+`limits.output_bytes` leaves no room for it.
+
+Atlas refuses the request before any contact or saved record if a list is empty or
+invalid, a port appears twice, an option is repeated, ports and a group are given
+together, the group is unknown, or any port is not allowed for that protocol. The
+error names the field and where to look, not the value you sent.
+
+Only the ports in use count against `limits.observations`. If every allowed port is too
+many for one check, a narrower selection still works. An oversized default is refused,
+never cut short.
+
+A saved batch keeps its ports. Resume, preview and continue take only the batch ID and
+refuse a port selection; to check other ports, start a new check. They also need the
+allowed lists to be the same as when the batch was collected, including ports that the
+batch did not use. Changing `defaults` or `groups` does not affect saved batches. A
+batch narrower than the allowed lists records both lists in its own immutable
+`batch_stored` event, so no store upgrade is needed. Atlas compares that record with
+the current policy before it uses the batch. A batch without the record covers every
+allowed port: missing results are treated as damage, never as a smaller selection.
+Older Atlas versions can query a narrower batch but refuse to resume or continue it.
+
+Callers select a configured name and allowed ports, never addresses, commands or bounds.
 Operator limits can only lower V1 ceilings. Checks share one operation deadline,
 concurrency/rate limit (at most 32 starts/second) and nonrenewing per-host budget;
 fair reduced attempt deadlines leave time for later ports and durable storage.

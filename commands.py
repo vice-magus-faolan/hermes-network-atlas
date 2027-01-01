@@ -9,6 +9,7 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 from .config import Policy
+from .endpoint_selection import PLAN_OPTION, from_text
 from .errors import RequestError, error_message
 from .tools import Handlers, status, update_receipt
 from .updates import Update, operator_update
@@ -80,6 +81,16 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     endpoints = commands.add_parser("check-endpoints", allow_abbrev=False,
                                     help="Make new TCP/UDP checks on an authorized network and save the results")
     endpoints.add_argument("network")
+    # Repeats reach the shared validator, which refuses them instead of keeping the last.
+    endpoints.add_argument("--tcp-ports", action="append", metavar="PORTS",
+                           help="Check only these allowed TCP ports, for example 22,2222; "
+                                "no UDP unless --udp-ports is also given")
+    endpoints.add_argument("--udp-ports", action="append", metavar="PORTS",
+                           help="Check only these allowed UDP ports; no TCP unless --tcp-ports is also given")
+    endpoints.add_argument("--group", action="append", metavar="NAME",
+                           help="Check one port group from this network's policy, instead of port options")
+    endpoints.add_argument(PLAN_OPTION, action="store_true",
+                           help="Show the ports and number of checks; no network contact, nothing saved")
     resume = commands.add_parser("resume-endpoints", allow_abbrev=False,
                                  help="Finish processing a saved endpoint batch; no network contact")
     resume.add_argument("batch_id", help="Resume stored local endpoint evidence; never collects")
@@ -128,10 +139,12 @@ def _read_command(args: argparse.Namespace, policy: Policy) -> dict | None:
     handlers = Handlers(lambda: policy)
     endpoint_keys = {"resume-endpoints": "batch_id", "preview-endpoints": "preview_batch_id",
                      "continue-endpoints": "continue_batch_id"}
-    if args.atlas_action in endpoint_keys or args.atlas_action == "check-endpoints":
-        selection = ({"network": args.network} if args.atlas_action == "check-endpoints" else
-                     {endpoint_keys[args.atlas_action]: args.batch_id})
-        return json.loads(handlers.check_endpoints(selection))
+    if args.atlas_action in endpoint_keys:
+        return json.loads(handlers.check_endpoints({endpoint_keys[args.atlas_action]: args.batch_id}))
+    if args.atlas_action == "check-endpoints":
+        selection = from_text({"tcp_ports": args.tcp_ports, "udp_ports": args.udp_ports, "group": args.group})
+        plan = {"plan_only": True} if args.plan_only else {}
+        return json.loads(handlers.check_endpoints({"network": args.network, **selection, **plan}))
     if args.atlas_action == "inspect":
         return json.loads(handlers.inspect({"target": args.target}))
     if args.atlas_action == "discover":
