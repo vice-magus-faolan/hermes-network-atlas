@@ -210,15 +210,22 @@ class NativeRuntimeTests(unittest.TestCase):
     def test_native_continuation_producer_cold_owner_shared_reader_and_isolated_control(self):
         self.endpoint_profiles('native_endpoint_continuation.py')
 
-    def endpoint_profiles(self, script):
+    def test_native_selected_ports_plan_collect_continue_cold_owner_and_foreign_reader(self):
+        self.endpoint_profiles('native_endpoint_selection.py', grant={
+            'enabled': True, 'tcp_ports': [22, 445, 2222, 8006], 'udp_ports': [21027],
+            'defaults': {'tcp_ports': [22, 8006]},
+            'groups': {'ssh': {'tcp_ports': [22, 2222]}, 'smb': {'tcp_ports': [445]},
+                       'sync': {'tcp_ports': [8006], 'udp_ports': [21027]}}}, modes=('collect', 'owner', 'reader'))
+
+    def endpoint_profiles(self, script, *, grant=None, modes=None):
         root = runtime_root()
         continuation = script == 'native_endpoint_continuation.py'
         with scratch_home() as directory:
             scratch = Path(directory)
             (scratch / 'synthetic-atlas-home').touch()
             shared = scratch / 'shared.sqlite3'
-            for mode in (('collect', 'owner', 'reader', 'isolated') if continuation else
-                         ('collect', 'reader', 'isolated')):
+            for mode in modes or (('collect', 'owner', 'reader', 'isolated') if continuation else
+                                  ('collect', 'reader', 'isolated')):
                 home = scratch / ('collect' if mode == 'owner' else mode)
                 if mode != 'owner':
                     copy_plugin(home / 'plugins' / 'network-atlas')
@@ -230,6 +237,8 @@ class NativeRuntimeTests(unittest.TestCase):
                                               'endpoints': {'enabled': True, 'tcp_ports': (
                                                   [22, 2222] if continuation else [22, 2222, 8006, 8384, 22000]),
                                                   'udp_ports': [2222, 22000] if continuation else [21027, 22000]}}}
+                    if grant is not None:
+                        raw['networks']['lab']['endpoints'] = grant
                     if continuation:
                         raw['limits'] = {'operation_timeout_seconds': 2, 'host_timeout_seconds': 1}
                 if mode != 'owner':
