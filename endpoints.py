@@ -14,10 +14,12 @@ import sqlite3
 import time
 from typing import TYPE_CHECKING
 
-from .batches import Probe, _scope, _validate_probes, store_batch
+from .batches import Probe, _validate_probes, store_batch
 from .config import ActiveScopeError, ConfigError, Limits, NAME_PATTERN, Network, Policy, validate_network
+from .endpoint_selection import Methods, only, requested, shown, with_ports
 from .errors import RequestError, StoreError, UpgradeRequiredError
 from .host_schedule import Scheduler
+from .host_transport import excluded
 from .storage import Store, encode, identifier, require_current_schema, response_json, timestamp, utc_now
 
 if TYPE_CHECKING:
@@ -27,7 +29,8 @@ STATES = ('open', 'closed', 'no_response', 'unavailable', 'not_started')
 RECOVERY_ERRORS = {
     'observations': ('limits.observations: endpoint address/port grid exceeds configured record budget; '
                      'restore sufficient limits and resume this batch'),
-    'policy': 'endpoint policy: check current network/port authorization and resume this batch',
+    'policy': ('endpoint policy: this batch needs its original network name and CIDR in policy and its unaltered '
+               'records; check them and resume this batch'),
     'store': 'endpoint store: check database availability and compatible schema; resume this batch',
     'upgrade': UpgradeRequiredError.diagnostic,
     'io': 'endpoint local I/O: check store access and available space; resume this batch',
@@ -56,6 +59,7 @@ RESULTS = {
 
 
 ENDPOINT_COLLECTORS = ('tcp_endpoint', 'endpoint')
+CHECK_ARGUMENTS = {'network', 'tcp_ports', 'udp_ports', 'group', 'plan_only'}
 
 
 def collector(network: Network) -> str:
@@ -78,24 +82,29 @@ class EndpointObservationLimitError(RequestError):
     """The saved endpoint grid no longer fits the current observation budget."""
 
 
-def _authorized_network(policy: Policy, name: str) -> Network:
-    """Endpoint grants are independent of ping, ICMP, legacy ports and SSH."""
+def configured_network(policy: Policy, name: str, *, contact: bool) -> Network:
+    """Find a network in today's policy; new contact also needs its endpoint grant.
+
+    That grant is independent of ping, ICMP, legacy ports and SSH. Scopes that need
+    allow_public need it for saved work too, as for every other active collector.
+    """
     network = next((item for item in policy.networks if item.name == name), None)
     if network is None:
         raise RequestError('network: select a configured endpoint network')
-    if not network.endpoint_methods:
-        raise RequestError('network.endpoints: enabled and nonempty tcp_ports or udp_ports required')
+    if contact and not network.endpoints_enabled:
+        raise RequestError('network.endpoints: enabled and nonempty tcp_ports or udp_ports, '
+                           'or choose_tcp_ports/choose_udp_ports, required')
     validate_network(network, active=True)
     return network
 
 
-def network_policy(policy: Policy, name: str) -> Network:
+def _within_budget(policy: Policy, network: Network) -> Network:
     """Refuse over-budget collection before planning or transport effects."""
-    network = _authorized_network(policy, name)
     if ip_network(network.cidr).num_addresses * len(network.endpoint_methods) > policy.limits.observations:
         raise EndpointObservationLimitError(
             'limits.observations: endpoint address/port grid exceeds configured record budget; '
-            'check the configured limit against the original grid before retrying')
+            'check the configured limit against the original grid before retrying; '
+            'a new check can select fewer ports')
     return network
 
 
@@ -105,21 +114,22 @@ def plans(network: Network) -> dict[str, tuple[str, int]]:
             for index, address in enumerate(ip_network(network.cidr)) for method, port in network.endpoint_methods}
 
 
-def validate_probes(policy: Policy, name: str, probes: tuple[Probe, ...], *,
+def validate_probes(policy: Policy, network: Network, probes: tuple[Probe, ...], *,
                     selection: tuple[str, ...] | None = None) -> dict[str, tuple[str, int]]:
-    """Reject missing/duplicate/forged evidence before storage or projection."""
-    network = _authorized_network(policy, name)
+    """Reject missing/duplicate/forged evidence before storage or projection.
+
+    network holds exactly the original check's ports; selection is a continuation's part of that grid.
+    """
     addresses = ip_network(network.cidr).num_addresses
-    # Compare saved authorization before budget: expansion is not a request to
-    # increase collection limits. Only matching, in-budget grids become plans.
+    # Check the evidence before the budget: a damaged batch is not a limit problem.
+    # Only complete, in-budget grids become plans.
     names = (set(selection) if selection is not None else {
         f'{method}_{port}_{index}' for index in range(addresses) for method, port in network.endpoint_methods})
     if len(probes) != len(names) or {probe.probe_name for probe in probes} != names:
-        raise RequestError('network.endpoints.tcp_ports/udp_ports: '
-                           'endpoint evidence grid must match current port policy')
-    expected = plans(network_policy(policy, name))
+        raise RequestError('endpoint evidence: every address and port of the original check is required')
+    expected = plans(_within_budget(policy, network))
     if not names <= expected.keys():
-        raise RequestError('network.endpoints.tcp_ports/udp_ports: saved selection is outside current port policy')
+        raise RequestError('endpoint evidence: saved selection is outside the original check')
     for probe in probes:
         if ((probe.outcome, probe.diagnostic_code) not in RESULTS
                 or probe.observations or probe.evidence_kind != protocol(probe.probe_name) + '_endpoint'
@@ -136,18 +146,22 @@ def _owned_batch(store: Store, batch_id: str):
     return batch
 
 
-def _stored(store: Store, batch_id: str):
-    batch = _owned_batch(store, batch_id)
-    network = _authorized_network(store.policy, batch['scope_name'])
-    if batch['collector'] != collector(network):
-        raise RequestError('endpoint policy: saved transport protocols must match current port policy')
-    kind, scope, _ = _scope(store, batch['collector'], batch['scope_name'])
-    if (batch['scope_kind'], batch['scope_value']) != (kind, scope):
+def saved_network(store: Store, batch: sqlite3.Row, methods: Methods) -> Network:
+    """The batch's own network with exactly its saved ports, for reading and recovery.
+
+    The name and CIDR must still match today's policy. The ports need not: they
+    describe past work and never permit contact.
+    """
+    network = only(configured_network(store.policy, batch['scope_name'], contact=False), methods)
+    validate_network(network, active=True)
+    if (batch['scope_kind'], batch['scope_value']) != ('network', network.cidr):
         raise RequestError('network.cidr: saved endpoint scope must match current network policy')
-    return batch
+    if batch['collector'] != collector(network):
+        raise RequestError('endpoint evidence: saved transport protocols must match the saved ports')
+    return network
 
 
-def _project(store: Store, batch, *, reservation: Reservation | None = None) -> dict:
+def _project(store: Store, batch: sqlite3.Row, network: Network, selection: tuple[str, ...] | None) -> dict:
     """One transaction serializes double resumes and prevents partial projections."""
     # Historical identity must remain visible after a policy limit is lowered.
     # The immutable hard ceiling bounds reads; current limits still gate use.
@@ -155,9 +169,7 @@ def _project(store: Store, batch, *, reservation: Reservation | None = None) -> 
                                     (batch['id'], Limits().observations + 1)).fetchall()
     probes = tuple(Probe(row['probe_name'], row['outcome'], row['started_at'], row['ended_at'], row['coverage_kind'],
                          row['coverage_value'], row['evidence_kind'], row['diagnostic_code']) for row in rows)
-    from .endpoint_continuation import saved_selection
-    grid = validate_probes(store.policy, batch['scope_name'], probes,
-                           selection=saved_selection(store, batch['id'], reservation))
+    grid = validate_probes(store.policy, network, probes, selection=selection)
     _validate_probes(store, batch['collector'], 'network', batch['scope_value'], batch['started_at'],
                      batch['ended_at'], batch['completion'], probes)
     previous = store.connection.execute(
@@ -211,43 +223,67 @@ def check(policy: Policy, params: object) -> dict:
     if isinstance(params, dict) and set(params) in ({'preview_batch_id'}, {'continue_batch_id'}):
         from .endpoint_continuation import continuation
         return continuation(policy, params)
-    if not isinstance(params, dict) or set(params) not in ({'network'}, {'batch_id'}):
-        raise RequestError('endpoint arguments: select a configured network OR exact batch_id, no other arguments')
-    key = next(iter(params))
+    if not isinstance(params, dict) or set(params) != {'batch_id'} and not (
+            'network' in params and set(params) <= CHECK_ARGUMENTS):
+        raise RequestError('endpoint arguments: select a configured network, optionally with group OR '
+                           'tcp_ports/udp_ports, or give exactly one saved batch ID alone; '
+                           'a saved batch keeps its own ports')
+    key = 'network' if 'network' in params else 'batch_id'
     value = params[key]
     if not isinstance(value, str) or re.fullmatch(NAME_PATTERN, value) is None:
         raise RequestError(f'{key}: stable configured network name or batch ID required')
     deadline = time.monotonic() + policy.limits.operation_timeout_seconds
     # Ensure even a post-commit failure receipt can be emitted before any effects.
-    response_json({**_receipt('0' * 36), 'stage': 'projection', 'completion': 'complete',
-                   'error': longest_recovery_error(policy)},
-                  policy.limits.output_bytes)
-    receipt = _receipt()
+    # A plan has no effects to recover from; its caller bounds the plan itself.
+    if params.get('plan_only') is not True:
+        response_json({**_receipt('0' * 36), 'stage': 'projection', 'completion': 'complete',
+                       'error': longest_recovery_error(policy)},
+                      policy.limits.output_bytes)
     if key == 'network':
-        network = network_policy(policy, value)
-        require_current_schema(policy, deadline=deadline)
-        started = timestamp(utc_now())
-        reserve = min(policy.limits.busy_timeout_ms / 1000, policy.limits.operation_timeout_seconds / 4)
-        probes = Scheduler(network, policy, deadline - reserve, endpoints=True).run()
-        completion = collection_completion(probes)
-        with Store(policy, writable=True, deadline=deadline) as store:
-            batch_id = store_batch(store, collector(network), value, started, timestamp(utc_now()),
-                                   completion, probes, deadline=deadline)
-            if not isinstance(batch_id, str):
-                raise ValueError('endpoint persistence did not return a batch ID')
-        receipt = {**_receipt(batch_id), 'collection_performed': True, 'completion': completion}
-    else:
-        # Validate ID/ownership before claiming anything persisted. Never create
-        # a missing store on the resume path or borrow another profile's grant.
-        with Store(policy, deadline=deadline) as store:
-            batch = _owned_batch(store, value)
-            previous = store.connection.execute('SELECT 1 FROM applications WHERE batch_id=?', (value,)).fetchone()
-            receipt = {**_receipt(value), 'completion': batch['completion'],
-                       'applied': previous is not None, 'projected': previous is not None}
+        plan_only = params.get('plan_only', False)
+        if type(plan_only) is not bool:
+            raise RequestError('plan_only: boolean required')
+        network = _within_budget(policy, requested(configured_network(policy, value, contact=True), params))
+        return _plan(network) if plan_only else _collect(policy, network, deadline)
+    # Validate ID/ownership before claiming anything persisted. Never create
+    # a missing store on the resume path or borrow another profile's grant.
+    with Store(policy, deadline=deadline) as store:
+        batch = _owned_batch(store, value)
+        previous = store.connection.execute('SELECT 1 FROM applications WHERE batch_id=?', (value,)).fetchone()
+        receipt = {**_receipt(value), 'completion': batch['completion'],
+                   'applied': previous is not None, 'projected': previous is not None}
+    return _finish(policy, receipt, deadline)
+
+
+def _plan(network: Network) -> dict:
+    """Show the exact grid a check would use, without store access, reservation or contact."""
+    addresses = [str(address) for address in ip_network(network.cidr)]
+    skipped = sum(excluded(network, address) for address in addresses)
+    ports = len(network.endpoint_methods)
+    return {'network': network.name, 'scope_value': network.cidr, 'selected_ports': shown(network),
+            'eligible_count': (len(addresses) - skipped) * ports, 'excluded_count': skipped * ports,
+            'observation_count': len(addresses) * ports, 'stage': 'plan',
+            'collection_performed': False, 'persisted': False}
+
+
+def _collect(policy: Policy, network: Network, deadline: float) -> dict:
+    """Check exactly this network's ports and save them with the batch."""
+    require_current_schema(policy, deadline=deadline)
+    started = timestamp(utc_now())
+    reserve = min(policy.limits.busy_timeout_ms / 1000, policy.limits.operation_timeout_seconds / 4)
+    probes = Scheduler(network, policy, deadline - reserve, endpoints=True).run()
+    completion = collection_completion(probes)
+    with Store(policy, writable=True, deadline=deadline) as store:
+        batch_id = store_batch(store, collector(network), network.name, started, timestamp(utc_now()),
+                               completion, probes, deadline=deadline, endpoint_methods=network.endpoint_methods)
+        if not isinstance(batch_id, str):
+            raise ValueError('endpoint persistence did not return a batch ID')
+    receipt = {**_receipt(batch_id), 'collection_performed': True, 'completion': completion}
     return _finish(policy, receipt, deadline)
 
 
 def _finish(policy: Policy, receipt: dict, deadline: float, *, reservation: Reservation | None = None) -> dict:
+    from .endpoint_continuation import saved_selection
     receipt['stage'] = 'projection'
     try:
         if reservation is not None and reservation.policy is not policy:
@@ -255,9 +291,10 @@ def _finish(policy: Policy, receipt: dict, deadline: float, *, reservation: Rese
         context = nullcontext(reservation.store) if reservation is not None else Store(
             policy, writable=True, deadline=deadline)
         with context as store, store.transaction():
-            batch = _stored(store, receipt['batch_id'])
+            batch = _owned_batch(store, receipt['batch_id'])
+            network, selection = saved_selection(store, batch, reservation)
             receipt['completion'] = batch['completion']
-            result = _project(store, batch, reservation=reservation)
+            result = _project(store, batch, network, selection)
             completion = batch['completion']
         receipt.update(applied=True, projected=True, completion=completion)
         receipt['stage'] = 'readback'
@@ -269,7 +306,7 @@ def _finish(policy: Policy, receipt: dict, deadline: float, *, reservation: Rese
         receipt.update(queryable=True, stage='queryable', observation_count=result['observation_count'],
                        state_counts=result['state_counts'])
         response_json(receipt, policy.limits.output_bytes)
-        return receipt
+        return with_ports(receipt, network, policy.limits.output_bytes)
     except (OSError, ValueError, sqlite3.Error) as exc:
         # Do not erase a durable ID, claim rolled-back work applied, or retry a
         # probe just because projection/query/output failed after persistence.

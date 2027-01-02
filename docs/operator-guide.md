@@ -250,7 +250,7 @@ render:
   to `[80, 443]`; choose at most four distinct ports in 1..65535, excluding 4403.
   ICMP-only uses `tcp_ports: []`. See [host-discovery policy](host-discovery-policy.md).
 - Endpoints need the master `networks.NAME.endpoints.enabled: true`, independently
-  of discovery or SSH, and at least one nonempty protocol list. TCP and UDP use
+  of discovery or SSH, and at least one nonempty protocol list or port choice. TCP and UDP use
   their own `tcp_ports`/`udp_ports` selections; UDP-only uses empty/omitted TCP.
   `enabled: false` pauses both, retaining valid native settings lists for later
   re-enable; status shows only effective selections. Each list
@@ -259,6 +259,12 @@ render:
   must fit `limits.observations` before any traffic (at most 16 protocol/port pairs
   on a /24 with the hard 4096-record ceiling). For a standing mixed-protocol example
   and unchanged runtime budgets, see [endpoint policy](endpoint-checks.md#operator-policy).
+  These lists are what is allowed. Optional `endpoints.defaults` and `endpoints.groups`
+  name smaller sets of allowed ports for one check; only the ports that check uses count
+  against the limit. See [defaults and groups](endpoint-checks.md#allowed-ports-default-ports-and-groups).
+  On a private or link-local network, `endpoints.choose_tcp_ports: true` or
+  `choose_udp_ports: true` lets each check name its own ports without listing them first;
+  see [choosing ports](endpoint-checks.md#choosing-ports-per-check-on-a-private-network).
 - SSH needs `ssh.enabled: true` and a host entry such as
   `lab-a: {alias: lab-a, inspect: true}` under `ssh.hosts`, referencing an existing
   OpenSSH alias. Stored knowledge or a previous success cannot grant access.

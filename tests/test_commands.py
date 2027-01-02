@@ -94,7 +94,9 @@ class OperatorStatusTests(unittest.TestCase):
         self.assertEqual(result["configured_scopes"], [{"name": "lab", "cidr": "192.0.2.0/24", "passive": True,
                                                        "ping": True, "icmp_echo": False, "tcp_ports": [80, 443],
                                                        "endpoint_ports": [], "allow_public": True,
-                                                       "endpoint_udp_ports": []}])
+                                                       "endpoint_udp_ports": [], "endpoint_defaults": None,
+                                                       "endpoint_groups": [], "endpoint_choose_tcp_ports": False,
+                                                       "endpoint_choose_udp_ports": False}])
         self.assertEqual(set(self.home.rglob("*")), before)
 
     def test_cli_invalid_policy_refusal_has_explicit_no_effects_receipt(self):

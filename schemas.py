@@ -137,14 +137,30 @@ ENDPOINT_SCHEMA = {
     "description": ("Check explicitly configured TCP/UDP endpoints, persist, project and read back historical "
                     "evidence. Select network, no-contact resume batch_id, read-only preview_batch_id, OR "
                     "explicit continue_batch_id to make NEW checks of remaining unattempted protocol/port tuples. "
+                    "With network, name only the ports the user asked about: tcp_ports and/or udp_ports, OR one "
+                    "operator-defined group. A protocol you leave out is not checked. Without a selection the "
+                    "operator's configured ports are checked. Policy must allow every port: network_query "
+                    "view=status shows listed ports, defaults and groups in configured_scopes; "
+                    "endpoint_choose_tcp_ports or endpoint_choose_udp_ports true means you may name other ports of "
+                    "that protocol. plan_only shows the exact ports without contact. Saved batches keep their own "
+                    "ports; continuing needs only the remaining ones to be allowed still. "
                     "UDP sends one empty unicast datagram; silence is unknown, not open/closed. "
                     "Read stored results via network_query view=endpoints. Responses do not create device "
                     "identity or machine inventory; use authorized network_inspect for that. "
                     "No service identity, greetings or SSH authority."),
     "parameters": {"type": "object", "additionalProperties": False,
-                   "properties": {key: {"type": "string", "maxLength": 64,
-                                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
-                                  for key in ("network", "batch_id", "preview_batch_id", "continue_batch_id")},
+                   "properties": {
+                       **{key: {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
+                          for key in ("network", "batch_id", "preview_batch_id", "continue_batch_id")},
+                       **{key: {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                                "items": {"type": "integer", "minimum": 1, "maximum": 65535},
+                                "description": f"With network only: check just these allowed {name} ports."}
+                          for key, name in (("tcp_ports", "TCP"), ("udp_ports", "UDP"))},
+                       "group": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                                 "description": "With network only, instead of ports: one configured port group."},
+                       "plan_only": {"type": "boolean", "description": (
+                           "With network only: show the selected ports and number of checks. "
+                           "No contact, nothing saved.")}},
                    "oneOf": [{"required": [key]} for key in
                              ("network", "batch_id", "preview_batch_id", "continue_batch_id")]},
 }

@@ -431,21 +431,19 @@ class EndpointTests(unittest.TestCase):
         page = self.rows(policy)
         with storage.Store(policy) as store:
             history = tuple(store.connection.iterdump())
-        # Enlargements exceed the SAME budget that admitted the saved batch.
-        # Port replacement and a one-record limit also require full saved-name
-        # identity, not just a count comparison or a current-limit-sized prefix.
+        # A different network is never the saved one, whatever the budget. Port edits
+        # leave the saved grid as it was, so only its own size is charged.
+        wider, replaced = ({'endpoints': {'enabled': True, 'tcp_ports': ports}}
+                           for ports in ([22, 2222, 443], [22, 443]))
         for change, network_change, budget in (
-                ('ports', {'endpoints': {'enabled': True, 'tcp_ports': [22]}}, 4),
-                ('disabled', {'endpoints': {'enabled': False}}, 4),
                 ('removed', {}, 4),
                 ('cidr', {'cidr': '192.0.2.10/31'}, 4),
                 ('observations', {}, 3),
                 ('observations_minimum', {}, 1),
+                ('observations_wider_ports', wider, 3),
+                ('observations_replaced_ports', replaced, 1),
                 ('widen_cidr', {'cidr': '192.0.2.8/30'}, 4),
-                ('widen_ports', {'endpoints': {'enabled': True, 'tcp_ports': [22, 2222, 443]}}, 4),
-                ('widen_cidr_lower_budget', {'cidr': '192.0.2.8/30'}, 1),
-                ('widen_ports_lower_budget', {'endpoints': {'enabled': True, 'tcp_ports': [22, 2222, 443]}}, 1),
-                ('replace_ports_lower_budget', {'endpoints': {'enabled': True, 'tcp_ports': [22, 443]}}, 1)):
+                ('widen_cidr_lower_budget', {'cidr': '192.0.2.8/30'}, 1)):
             raw = json.loads(original)
             if change == 'removed':
                 raw['networks'] = {}
@@ -460,10 +458,10 @@ class EndpointTests(unittest.TestCase):
                 if change.startswith('observations'):
                     self.assertTrue(failed['error'].startswith('limits.observations:'), failed)
                     self.assertIn('record budget', failed['error'])
-                    self.assertNotIn('network/port authorization', failed['error'])
+                    self.assertNotIn('network name and CIDR', failed['error'])
                 else:
                     self.assertTrue(failed['error'].startswith('endpoint policy:'), failed)
-                    self.assertIn('network/port authorization', failed['error'])
+                    self.assertIn('network name and CIDR', failed['error'])
                     self.assertNotIn('limits.observations', failed['error'])
                 self.assertLessEqual(len(emitted.encode()), 500)
                 self.assertEqual(failed['batch_id'], result['batch_id'])
@@ -480,6 +478,17 @@ class EndpointTests(unittest.TestCase):
             with storage.Store(policy) as store:
                 self.assertEqual(tuple(store.connection.iterdump()), history)
             self.assertEqual(self.rows(policy), page)
+        for change in (wider, replaced, {'endpoints': {'enabled': False}}):
+            raw = json.loads(original)
+            raw['networks']['lab'].update(change)
+            path.write_text(json.dumps(raw))
+            with self.subTest(recovers=change), patch.object(
+                    transport.socket, 'socket', side_effect=AssertionError('recovery contact')):
+                recovered = json.loads(fixture_handlers(self.home).check_endpoints({'batch_id': result['batch_id']}))
+                self.assertTrue(recovered['queryable'], recovered)
+                self.assertEqual(recovered['selected_ports'], {'tcp': [22, 2222], 'udp': []})
+            with storage.Store(policy) as store:
+                self.assertEqual(tuple(store.connection.iterdump()), history)
         path.write_bytes(original)
         with patch.object(endpoints.Scheduler, 'run') as collect:
             recovered = json.loads(fixture_handlers(self.home).check_endpoints({'batch_id': result['batch_id']}))
@@ -547,7 +556,7 @@ class EndpointTests(unittest.TestCase):
             self.assertLessEqual(len(emitted.encode()), 500)
             self.assertTrue(limited['error'].startswith('limits.observations:'), limited)
             self.assertIn('record budget', limited['error'])
-            self.assertNotIn('network/port authorization', limited['error'])
+            self.assertNotIn('network name and CIDR', limited['error'])
             for key in ('batch_id', 'completion', 'persisted', 'applied', 'projected'):
                 self.assertEqual(limited[key], failed[key])
             self.assertEqual(limited['stage'], 'projection')

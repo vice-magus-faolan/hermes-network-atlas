@@ -24,6 +24,7 @@ from .core import INTERFACE_TYPES
 
 if TYPE_CHECKING:
     from .endpoint_continuation import Reservation
+    from .endpoint_selection import Methods
 
 OUTCOMES = ("success", "unavailable", "timeout", "output_limit", "command_failed", "parse_failed", "not_started")
 EVIDENCE_KINDS = ("local_interface", "cached_neighbor", "ping_response", "ssh_response",
@@ -100,14 +101,14 @@ def _scope(store: Store, collector: str, scope_name: str) -> tuple[str, str, str
                 "ssh.enabled/ssh.hosts.inspect: stored alias is not currently authorized; "
                 "restore intended policy or select an eligible batch")
         return "ssh_alias", scope_name, "ssh:" + scope_name
-    mode = {"local_passive": "passive", "ping": "ping", "tcp_endpoint": "endpoint_ports",
-            "endpoint": "endpoint_methods"}.get(collector)
+    mode = {"local_passive": "passive", "ping": "ping", "tcp_endpoint": "endpoints_enabled",
+            "endpoint": "endpoints_enabled"}.get(collector)
     if mode is None:
         raise ValueError("unknown collector")
     network = next((net for net in store.policy.networks if net.name == scope_name), None)
     if network is None or not getattr(network, mode):
         setting = {"passive": "network.discovery.passive", "ping": "network.discovery.ping",
-                   "endpoint_ports": "network.endpoints", "endpoint_methods": "network.endpoints"}[mode]
+                   "endpoints_enabled": "network.endpoints"}[mode]
         raise RequestError(
             f"{setting}: stored scope requires a configured network and enabled collection mode; "
             "restore intended policy or select an eligible batch")
@@ -227,22 +228,21 @@ def _scalar_value(obs: Observation, store: Store) -> None:
 def store_batch(store: Store, collector: str, scope_name: str, started_at: str, ended_at: str,
                 completion: str, probes: tuple[Probe, ...], *, receipt: bool = False,
                 deadline: float | None = None, inspection_target: str | None = None,
-                endpoint_reservation: Reservation | None = None) -> str | dict:
+                endpoint_reservation: Reservation | None = None,
+                endpoint_methods: Methods | None = None) -> str | dict:
     """Validate all evidence first, then atomically append batch, probes, facts and event."""
     kind, scope, source = _scope(store, collector, scope_name)
     _times(started_at, ended_at, started_at, ended_at)
     _validate_probes(store, collector, kind, scope, started_at, ended_at, completion, probes)
     batch, operation = identifier(), identifier()
+    details: dict = {"completion": completion, "probe_count": len(probes)}
     if collector in {"tcp_endpoint", "endpoint"}:
-        from .endpoints import validate_probes
-        selection = endpoint_reservation.selection(store) if endpoint_reservation is not None else None
-        validate_probes(store.policy, scope_name, probes, selection=selection)
         if endpoint_reservation is not None:
-            if scope_name != endpoint_reservation.lineage.batch['scope_name']:
-                raise RequestError('endpoint continuation: reserved network required')
-            batch = endpoint_reservation.claim[1]
-    elif endpoint_reservation is not None:
-        raise ValueError("endpoint continuation requires endpoint evidence")
+            batch = _continued_batch(store, scope_name, probes, endpoint_reservation)
+        else:
+            details.update(_selected_ports(store, scope_name, probes, endpoint_methods))
+    elif endpoint_reservation is not None or endpoint_methods is not None:
+        raise ValueError("endpoint selection or continuation requires endpoint evidence")
 
     with store.transaction():
         if inspection_target is not None:
@@ -255,13 +255,34 @@ def store_batch(store: Store, collector: str, scope_name: str, started_at: str, 
         for probe in probes:
             _insert_probe(store, batch, probe, collector, source, completion)
         store.audit(operation, "batch_stored", source, ended_at, batch=batch,
-                    details={"completion": completion, "probe_count": len(probes)})
+                    details=details)
         result = batch_receipt(batch, completion, probes)
         if receipt:
             response_json(result, store.policy.limits.output_bytes)
         if deadline is not None and time.monotonic() >= deadline:
             raise ValueError("operation deadline during persistence")
     return result if receipt else batch
+
+
+def _continued_batch(store: Store, scope_name: str, probes: tuple[Probe, ...], reservation: Reservation) -> str:
+    """Accept only the reserved work; its claim and original batch already record the ports."""
+    from .endpoints import validate_probes
+    validate_probes(store.policy, reservation.lineage.network, probes, selection=reservation.selection(store))
+    if scope_name != reservation.lineage.batch['scope_name']:
+        raise RequestError('endpoint continuation: reserved network required')
+    return reservation.claim[1]
+
+
+def _selected_ports(store: Store, scope_name: str, probes: tuple[Probe, ...], methods: Methods | None) -> dict:
+    """Require the complete grid of allowed ports, and list those ports with the batch."""
+    from .endpoint_selection import RECORD, only, shown
+    from .endpoints import validate_probes
+    network = next(item for item in store.policy.networks if item.name == scope_name)
+    if not methods or not all(network.endpoint_allows(protocol, port) for protocol, port in methods):
+        raise ValueError("a new endpoint batch requires its allowed ports")
+    selected = only(network, methods)
+    validate_probes(store.policy, selected, probes)
+    return {RECORD: shown(selected)}
 
 
 def batch_receipt(batch: str, completion: str, probes: tuple[Probe, ...]) -> dict:
