@@ -67,8 +67,15 @@ class EndpointSelectionTests(unittest.TestCase):
         self.assertEqual(len(contacts), len(set(contacts)))
         return result, set(contacts)
 
-    def check(self, params, fixture=None):
-        return self.run_with(lambda: self.handlers().check_endpoints(params), fixture)
+    def check(self, params, fixture=None, policy=None):
+        return self.run_with(lambda: self.handlers(policy).check_endpoints(params), fixture)
+
+    def changed(self, network=None, **settings):
+        """Today's policy after an edit, with enough time to finish whatever remains."""
+        raw = copy.deepcopy({**self.raw, 'limits': {}})
+        raw['networks']['lab'].update(network or {})
+        raw['networks']['lab']['endpoints'].update(settings)
+        return self.policy(raw)
 
     def without_contact(self, params, policy=None):
         with patch.object(transport.socket, 'socket', side_effect=AssertionError('unexpected contact')):
@@ -93,6 +100,77 @@ class EndpointSelectionTests(unittest.TestCase):
         self.assertTrue(result['queryable'], result)
         self.assertGreater(result['state_counts']['not_started'], 0)
         return result, contacts
+
+    def unfinished(self, params, pending):
+        """A check that finished every port except one, which it never started."""
+        begin = transport.begin_endpoint
+
+        def started(network, address, port, deadline, *, protocol='tcp'):
+            if (protocol, port) == pending:
+                return None, ('not_started', 'effective_deadline_before_start', False)
+            return begin(network, address, port, deadline, protocol=protocol)
+        with patch.object(transport, 'begin_endpoint', started):
+            result, contacts = self.check(params)
+        self.assertTrue(result['queryable'], result)
+        self.assertEqual(result['state_counts']['not_started'], 254)
+        self.assertNotIn(pending, {(protocol, port) for _, protocol, port in contacts})
+        return result['batch_id'], contacts
+
+    def assert_finishes_exactly(self, batch, contacts, ports, policy):
+        """Recover, preview and finish under this policy: its own ports, each pair once."""
+        before = self.history()
+        for key in ('batch_id', 'preview_batch_id'):
+            saved = self.without_contact({key: batch}, policy)
+            self.assertNotIn('error', saved)
+            self.assertEqual(saved['selected_ports'], ports)
+        self.assertEqual(self.history(), before)
+        result, new = self.check({'continue_batch_id': batch}, policy=policy)
+        self.assertTrue(result.get('queryable') and result['collection_performed'], result)
+        self.assertEqual(result['selected_ports'], ports)
+        expected = {(f'192.168.1.{i}', protocol, port) for i in range(1, 255)
+                    for protocol in ('tcp', 'udp') for port in ports[protocol]}
+        self.assertEqual(new, expected - contacts)
+        final = self.without_contact({'preview_batch_id': result['batch_id']}, policy)
+        self.assertEqual((final['state'], final['progress']['attempted']), ('exhausted', len(expected)))
+
+    def test_unrelated_port_changes_never_invalidate_a_saved_check(self):
+        ssh, mixed = {'tcp': [22, 2222], 'udp': []}, {'tcp': [22], 'udp': [21027]}
+        only_ssh = {'tcp_ports': [22, 2222], 'udp_ports': [], 'defaults': {'tcp_ports': [22]}, 'groups': {}}
+        cases = (('narrowed, port added', {}, {'group': 'ssh'}, ssh, {'tcp_ports': [22, 443, 445, 2222, 8006]}),
+                 ('narrowed, port removed', {}, {'group': 'ssh'}, ssh, {'tcp_ports': [22, 2222, 8006]}),
+                 ('narrowed, only its ports left', {}, {'group': 'ssh'}, ssh, only_ssh),
+                 ('narrowed, group changed', {}, {'group': 'ssh'}, ssh, {'groups': {'ssh': {'tcp_ports': [445]}}}),
+                 ('full, port added', only_ssh, {'tcp_ports': [22, 2222]}, ssh, {'tcp_ports': [22, 445, 2222]}),
+                 ('full, protocol added', only_ssh, {'tcp_ports': [22, 2222]}, ssh, {'udp_ports': [21027]}),
+                 ('mixed, both lists changed', {}, {'tcp_ports': [22], 'udp_ports': [21027]}, mixed,
+                  {'tcp_ports': [22, 443], 'udp_ports': [21027, 22000]}))
+        original = copy.deepcopy(self.grant)
+        for name, grant, params, ports, change in cases:
+            with self.subTest(change=name):
+                self.grant.clear()
+                self.grant.update({**copy.deepcopy(original), **grant})
+                saved, contacts = self.partial({'network': 'lab', **params})
+                self.assert_finishes_exactly(saved['batch_id'], contacts, ports, self.changed(**change))
+
+    def test_withdrawing_a_port_matters_only_while_its_checks_are_unattempted(self):
+        # The last case moves the unfinished TCP number to UDP, which the saved check never covered.
+        cases = ((('tcp', 2222), {'group': 'ssh'}, {'tcp': [22, 2222], 'udp': []},
+                  {'tcp_ports': [2222]}, {'tcp_ports': [22, 445]}),
+                 (('udp', 21027), {'tcp_ports': [22], 'udp_ports': [21027]}, {'tcp': [22], 'udp': [21027]},
+                  {'tcp_ports': []}, {'udp_ports': []}),
+                 (('tcp', 22), {'tcp_ports': [22], 'udp_ports': [21027]}, {'tcp': [22], 'udp': [21027]},
+                  {'udp_ports': []}, {'tcp_ports': [21027], 'udp_ports': [22, 21027]}))
+        for pending, params, ports, finished_withdrawn, pending_withdrawn in cases:
+            with self.subTest(pending=pending):
+                batch, contacts = self.unfinished({'network': 'lab', **params}, pending)
+                before, refusing = self.history(), self.changed(**pending_withdrawn)
+                for key in ('batch_id', 'preview_batch_id'):
+                    self.assertNotIn('error', self.without_contact({key: batch}, refusing))
+                with patch.object(continuation, 'Scheduler', side_effect=AssertionError('collected')):
+                    refused = self.without_contact({'continue_batch_id': batch}, refusing)
+                self.assertIn('nothing was reserved or contacted', refused['error'])
+                self.assertEqual(self.history(), before)
+                self.assert_finishes_exactly(batch, contacts, ports, self.changed(**finished_withdrawn))
 
     def test_ssh_ports_by_number_or_group_on_every_route_contact_only_those_ports(self):
         routes = (lambda: self.handlers().check_endpoints({'network': 'lab', 'tcp_ports': [22, 2222]}),
