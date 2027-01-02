@@ -252,7 +252,7 @@ last-inspection success/failure/time. Config alone does not establish reachabili
 Status reports `known_devices` as total inventory, `observed_devices` and
 `stale_devices` as age-qualified subsets, and `status_counts` for known/retired
 records too. Observed does not mean reachable now. `configured_scopes` lists each
-current named CIDR, enabled discovery modes, and allowed endpoint ports with their
+current named CIDR, enabled discovery modes, and allowed endpoint ports and port choice with their
 [defaults and groups](endpoint-checks.md#allowed-ports-default-ports-and-groups). `last_discovery` is the latest
 local-profile LAN batch, distinct from `last_collection` (which can be SSH) and
 `last_inspection`. It includes immutable scope, start/end time, complete/partial/

@@ -51,8 +51,9 @@ Each endpoint list can contain **0..32** distinct strict integer ports in
 1..65535, excluding 4403. The 32-port ceiling gives smaller networks useful
 headroom without permitting an arbitrary port sweep; it is a selection limit,
 not a concurrency setting. `enabled` defaults false and is the master switch for
-both protocols. With `enabled: true`, at least one list must be nonempty; each
-protocol is selected only by its own list. UDP-only policy uses `enabled: true`,
+both protocols. With `enabled: true`, at least one list must be nonempty unless
+[port choice](#choosing-ports-per-check-on-a-private-network) is on; each
+protocol is selected only by its own settings. UDP-only policy uses `enabled: true`,
 `tcp_ports: []` (or omitted), and a nonempty `udp_ports` list. Omitted/empty UDP
 means no UDP traffic, even when TCP is selected. Set `enabled: false` to pause
 both protocols while retaining valid port lists in native settings; set it true
@@ -78,10 +79,42 @@ require a smaller list or scope. Invalid list errors name
 list whose grid is too large names `limits.observations`. No limit is raised
 automatically, and admission does not promise all endpoints will be checked.
 
+### Choosing ports per check on a private network
+
+On your own LAN you can allow port choice once per protocol, then name the ports in each
+check instead of listing them in policy first:
+
+```yaml
+    endpoints:
+      enabled: true
+      choose_tcp_ports: true
+```
+
+```sh
+hermes network-atlas check-endpoints home --tcp-ports 22,2222
+hermes network-atlas check-endpoints home --tcp-ports 445
+```
+
+- `choose_tcp_ports` and `choose_udp_ports` are separate and both default to false. TCP
+  choice never allows UDP, or the reverse. Without them, the lists below stay the exact
+  limit, as before.
+- They let anyone who can ask this profile for a check name any port of that protocol
+  except the excluded ones (TCP 4403; UDP 7, 19 and 4403). Use lists instead if some
+  devices on the network have other ports that must not be contacted.
+- They need a private (RFC1918) or link-local `cidr`. Atlas refuses them on any other
+  network, even with `allow_public: true`; list the ports there.
+- One check can still name at most 32 ports per protocol, and its whole grid must fit
+  `limits.observations` (16 ports on a /24).
+- A check that names no ports uses `defaults`, or else the listed ports. With neither,
+  it is refused. It never means every possible port.
+- `enabled: false` pauses choice too. Only policy can turn it on: a request or a saved
+  batch cannot.
+
 ### Allowed ports, default ports and groups
 
-`tcp_ports` and `udp_ports` list what is **allowed**. By default a check uses all of
-them. Two optional settings let a check use fewer, without editing policy each time:
+`tcp_ports` and `udp_ports` list what is **allowed** without port choice. By default a
+check uses all of them. Two optional settings let a check use fewer, without editing
+policy each time:
 
 ```yaml
     endpoints:
@@ -96,21 +129,23 @@ them. Two optional settings let a check use fewer, without editing policy each t
         sync: {tcp_ports: [8006], udp_ports: [21027]}
 ```
 
-- Without `defaults`, a check that names no ports uses every allowed port, as before.
+- Without `defaults`, a check that names no ports uses every listed port, as before.
   With `defaults`, it uses exactly those ports: a protocol missing from `defaults`
   is not checked.
-- A group is shorthand, not a grant. A group or default that names a port outside the
-  allowed lists is refused when someone uses it, and none of its ports are checked.
+- A group is shorthand, not a grant. A group or default that names a port this network
+  does not allow is refused when someone uses it, and none of its ports are checked.
   Other selections and stored queries keep working, so you can revoke a port first
   and tidy the groups afterwards.
 - `defaults` and each group need at least one port and follow the same port rules,
   including the excluded ports. A network can have up to 32 groups.
-- `configured_scopes` in `status` shows the allowed ports (`endpoint_ports`,
-  `endpoint_udp_ports`), `endpoint_defaults` (`null` means every allowed port) and
+- `configured_scopes` in `status` shows the listed ports (`endpoint_ports`,
+  `endpoint_udp_ports`), port choice (`endpoint_choose_tcp_ports`,
+  `endpoint_choose_udp_ports`), `endpoint_defaults` (`null` means every listed port) and
   `endpoint_groups`.
 
-Atlas versions before this feature reject `defaults` and `groups` as unknown keys and
-then refuse the whole policy. Remove both before going back to an older version.
+Atlas versions before this feature reject `defaults`, `groups`, `choose_tcp_ports` and
+`choose_udp_ports` as unknown keys and then refuse the whole policy. Remove them before
+going back to an older version.
 
 ### Which ports a check uses
 
@@ -150,19 +185,33 @@ invalid, a port appears twice, an option is repeated, ports and a group are give
 together, the group is unknown, or any port is not allowed for that protocol. The
 error names the field and where to look, not the value you sent.
 
-Only the ports in use count against `limits.observations`. If every allowed port is too
+Only the ports in use count against `limits.observations`. If every listed port is too
 many for one check, a narrower selection still works. An oversized default is refused,
 never cut short.
 
+### Saved checks and later policy changes
+
 A saved batch keeps its ports. Resume, preview and continue take only the batch ID and
-refuse a port selection; to check other ports, start a new check. They also need the
-allowed lists to be the same as when the batch was collected, including ports that the
-batch did not use. Changing `defaults` or `groups` does not affect saved batches. A
-batch narrower than the allowed lists records both lists in its own immutable
-`batch_stored` event, so no store upgrade is needed. Atlas compares that record with
-the current policy before it uses the batch. A batch without the record covers every
-allowed port: missing results are treated as damage, never as a smaller selection.
-Older Atlas versions can query a narrower batch but refuse to resume or continue it.
+refuse a port selection; to check other ports, start a new check.
+
+| Later change | Resume and preview (no contact) | Continue (new contact) |
+| --- | --- | --- |
+| Another port is added or removed | Work | Works, with the batch's own ports |
+| `defaults` or `groups` change | Work | Works, with the batch's own ports |
+| A port whose checks were all attempted is no longer allowed | Work | Works |
+| A port that still has unattempted checks is no longer allowed | Work | Refused before any reservation or contact |
+| `enabled: false` | Work | Refused if checks remain |
+| Network removed, renamed or its CIDR changed; another profile | Refused | Refused |
+
+Continue never skips a withdrawn port, because that would quietly change the check.
+Allow the port again if that is still intended, or start a new check.
+
+Each batch lists its ports and counts its results in its own immutable `batch_stored`
+event, so no store upgrade is needed. Atlas requires the event and the saved results to
+agree exactly. Batches saved by older versions have only the count; their ports come from
+the saved results, which must match that count and cover every address. Missing or changed
+evidence is refused as damage, never read as a smaller check. Older Atlas versions can
+query every batch, but resume or continue one only if it used all the ports in their lists.
 
 Callers select a configured name and allowed ports, never addresses, commands or bounds.
 Operator limits can only lower V1 ceilings. Checks share one operation deadline,
@@ -251,15 +300,17 @@ failed when none succeeded (including zero eligible work). Excluded destinations
 do not prevent completion; they remain in immutable history and final
 `state_counts`/`observation_count` alongside every failed or unstarted check.
 
-Resume requires the original profile and matching local network/port policy.
-Revocation preserves historical query access but cannot authorize projection.
-An `endpoint policy` recovery error includes removed/disabled networks, changed
-CIDRs and changed port grids. Restore the original authorization only if still
-appropriate, then resume the saved batch; do not delete history or recollect.
-Changed authorization is reported before observation-budget limits, even if a
-larger CIDR or port list exceeds the existing budget. With unchanged authorization,
-an observation-grid budget refusal names `limits.observations`, not network/port
-authorization. If lowered record/output limits prevent recovery, restore sufficient limits
+Resume requires the original profile and the same network name and CIDR in its policy,
+with `allow_public` where that CIDR needs it. It makes no contact, so it does not need
+the ports to be allowed still; see
+[later policy changes](#saved-checks-and-later-policy-changes).
+An `endpoint policy` recovery error means a removed network, a changed CIDR or damaged
+records. Restore the original network only if still appropriate, then resume the saved
+batch; do not delete history or recollect.
+These errors are reported before observation-budget limits, even if a larger CIDR
+exceeds the existing budget. Only the saved batch's own grid counts against that budget,
+and a refusal for its size names `limits.observations`.
+If lowered record/output limits prevent recovery, restore sufficient limits
 within existing ceilings. No automatic policy expansion occurs. A failure before
 persistence cannot promise a recoverable ID; another collection is a new check.
 
@@ -294,7 +345,8 @@ not unavailable local socket setup. Receive failures remain in `unavailable` too
 Continue makes NEW TCP/UDP traffic only for saved `not_started` tuples. It never
 retries open, closed, no-response or unavailable results, and never contacts
 excluded destinations. Current profile ownership and the exact original named
-network, CIDR and protocol/port grant must still match; evidence or another profile cannot
+network and CIDR must still match, and policy must still allow every protocol/port
+that has unattempted checks; evidence or another profile cannot
 grant access. The original grid must still fit `limits.observations`. All existing
 invocation deadlines, concurrency/rate, socket cleanup and output/record ceilings
 still apply, with the [continuation persistence reserve](#continuation-persistence-reserve)

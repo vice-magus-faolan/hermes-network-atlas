@@ -83,10 +83,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     endpoints.add_argument("network")
     # Repeats reach the shared validator, which refuses them instead of keeping the last.
     endpoints.add_argument("--tcp-ports", action="append", metavar="PORTS",
-                           help="Check only these allowed TCP ports, for example 22,2222; "
-                                "no UDP unless --udp-ports is also given")
+                           help="Check only these TCP ports, for example 22,2222; policy must list them or set "
+                                "choose_tcp_ports; no UDP unless --udp-ports is also given")
     endpoints.add_argument("--udp-ports", action="append", metavar="PORTS",
-                           help="Check only these allowed UDP ports; no TCP unless --tcp-ports is also given")
+                           help="Check only these UDP ports; policy must list them or set choose_udp_ports; "
+                                "no TCP unless --tcp-ports is also given")
     endpoints.add_argument("--group", action="append", metavar="NAME",
                            help="Check one port group from this network's policy, instead of port options")
     endpoints.add_argument(PLAN_OPTION, action="store_true",

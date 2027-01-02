@@ -30,6 +30,14 @@ datagrams under existing permissions. UDP excludes 7, 19 and 4403; UDP enablemen
 does not follow from TCP. `endpoints.enabled: false` disables both protocols,
 even with retained valid lists. Callers can name fewer of the allowed ports, or an
 operator-defined group of them; neither callers, groups nor defaults can add a port.
+On a private or link-local network only, operator policy can set `choose_tcp_ports` or
+`choose_udp_ports` so that callers may name any port of that protocol except the excluded
+ones. Both default to false, and `allow_public` does not extend them to other networks.
+This widens which services an authorized caller can contact, so keep lists where that
+matters. A check that names no ports never means every possible port.
+Saved checks stay readable and recoverable without contact by their original profile
+while the network name and CIDR match. New contact needs current permission for every
+port with unattempted checks; a saved record never supplies it.
 The address/protocol/port grid in use must fit the existing observation ceiling
 before traffic; larger selections do not increase concurrency/rate or deadlines.
 There is no raw-socket/helper fallback, sudo or privilege grant.

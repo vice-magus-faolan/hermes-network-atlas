@@ -433,7 +433,8 @@ class EndpointTests(unittest.TestCase):
             history = tuple(store.connection.iterdump())
         # A different network is never the saved one, whatever the budget. Port edits
         # leave the saved grid as it was, so only its own size is charged.
-        wider, replaced = ({'endpoints': {'enabled': True, 'tcp_ports': ports}} for ports in ([22, 2222, 443], [22, 443]))
+        wider, replaced = ({'endpoints': {'enabled': True, 'tcp_ports': ports}}
+                           for ports in ([22, 2222, 443], [22, 443]))
         for change, network_change, budget in (
                 ('removed', {}, 4),
                 ('cidr', {'cidr': '192.0.2.10/31'}, 4),
