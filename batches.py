@@ -101,14 +101,14 @@ def _scope(store: Store, collector: str, scope_name: str) -> tuple[str, str, str
                 "ssh.enabled/ssh.hosts.inspect: stored alias is not currently authorized; "
                 "restore intended policy or select an eligible batch")
         return "ssh_alias", scope_name, "ssh:" + scope_name
-    mode = {"local_passive": "passive", "ping": "ping", "tcp_endpoint": "endpoint_ports",
-            "endpoint": "endpoint_methods"}.get(collector)
+    mode = {"local_passive": "passive", "ping": "ping", "tcp_endpoint": "endpoints_enabled",
+            "endpoint": "endpoints_enabled"}.get(collector)
     if mode is None:
         raise ValueError("unknown collector")
     network = next((net for net in store.policy.networks if net.name == scope_name), None)
     if network is None or not getattr(network, mode):
         setting = {"passive": "network.discovery.passive", "ping": "network.discovery.ping",
-                   "endpoint_ports": "network.endpoints", "endpoint_methods": "network.endpoints"}[mode]
+                   "endpoints_enabled": "network.endpoints"}[mode]
         raise RequestError(
             f"{setting}: stored scope requires a configured network and enabled collection mode; "
             "restore intended policy or select an eligible batch")
@@ -267,20 +267,22 @@ def store_batch(store: Store, collector: str, scope_name: str, started_at: str, 
 def _continued_batch(store: Store, scope_name: str, probes: tuple[Probe, ...], reservation: Reservation) -> str:
     """Accept only the reserved work; its claim and original batch already record the ports."""
     from .endpoints import validate_probes
-    validate_probes(store.policy, scope_name, probes, selection=reservation.selection(store),
-                    methods=reservation.lineage.methods)
+    validate_probes(store.policy, reservation.lineage.network, probes, selection=reservation.selection(store))
     if scope_name != reservation.lineage.batch['scope_name']:
         raise RequestError('endpoint continuation: reserved network required')
     return reservation.claim[1]
 
 
 def _selected_ports(store: Store, scope_name: str, probes: tuple[Probe, ...], methods: Methods | None) -> dict:
-    """Require the complete grid, and describe it if it is narrower than the grant."""
-    from .endpoint_selection import narrow, recorded
+    """Require the complete grid of allowed ports, and list those ports with the batch."""
+    from .endpoint_selection import RECORD, only, shown
     from .endpoints import validate_probes
-    validate_probes(store.policy, scope_name, probes, methods=methods)
     network = next(item for item in store.policy.networks if item.name == scope_name)
-    return recorded(network, network if methods is None else narrow(network, methods))
+    if not methods or not all(network.endpoint_allows(protocol, port) for protocol, port in methods):
+        raise ValueError("a new endpoint batch requires its allowed ports")
+    selected = only(network, methods)
+    validate_probes(store.policy, selected, probes)
+    return {RECORD: shown(selected)}
 
 
 def batch_receipt(batch: str, completion: str, probes: tuple[Probe, ...]) -> dict:

@@ -470,38 +470,130 @@ class EndpointSelectionTests(unittest.TestCase):
             self.assertEqual(repeated['batch_id'], second['batch_id'])
         self.assertEqual(self.history(), history)
 
-    def test_changed_grants_and_foreign_profiles_cannot_use_a_saved_selection(self):
+    def test_saved_work_needs_its_owner_and_network_but_only_new_contact_needs_its_ports(self):
         first, _ = self.partial({'network': 'lab', 'group': 'ssh'})
         second, _ = self.check({'continue_batch_id': first['batch_id']},
                                SyntheticSockets(lambda address, port: 'filtered'))
         self.assertGreater(second['state_counts']['not_started'], 0)
         before, rows = self.history(), json.loads(self.handlers().query({'view': 'endpoints'}))
-        changes = (('widened', {'tcp_ports': [22, 443, 445, 2222, 8006]}), ('narrowed', {'tcp_ports': [22, 445, 2222]}),
-                   ('selected port revoked', {'tcp_ports': [22, 445, 8006]}), ('only the selection', {
-                       'tcp_ports': [22, 2222], 'udp_ports': []}),
-                   ('other protocol changed', {'udp_ports': []}), ('moved', {'tcp_ports': [], 'udp_ports': [22, 2222]}),
-                   ('disabled', {'enabled': False}))
-        policies = []
-        for name, change in changes:
-            raw = copy.deepcopy(self.raw)
-            raw['networks']['lab']['endpoints'].update(change)
-            policies.append((name, self.policy(raw)))
-        for name, change in (('cidr', {'cidr': '192.168.2.0/24'}), ('smaller cidr', {'cidr': '192.168.1.0/25'})):
-            raw = copy.deepcopy(self.raw)
-            raw['networks']['lab'].update(change)
-            policies.append((name, self.policy(raw)))
         shared = {**self.raw, 'store': {'shared_sqlite_path': str(self.policy().database)}}
-        policies += [('removed', self.policy({**self.raw, 'networks': {}})),
-                     ('foreign', self.policy(shared, self.home / 'foreign'))]
-        for name, policy in policies:
+        # A foreign profile stays refused even with the same network and every port open to it.
+        choosing = copy.deepcopy(shared)
+        choosing['networks']['lab']['endpoints']['choose_tcp_ports'] = True
+        lost = (('cidr', self.changed({'cidr': '192.168.2.0/24'})),
+                ('smaller cidr', self.changed({'cidr': '192.168.1.0/25'})),
+                ('removed', self.policy({**self.raw, 'networks': {}})),
+                ('foreign', self.policy(shared, self.home / 'foreign')),
+                ('foreign, choosing', self.policy(choosing, self.home / 'foreign')))
+        withdrawn = (('port revoked', self.changed(tcp_ports=[22, 445, 8006])),
+                     ('moved to udp', self.changed(tcp_ports=[], udp_ports=[22, 2222])),
+                     ('udp choice only', self.changed(tcp_ports=[], choose_udp_ports=True)),
+                     ('disabled', self.changed(enabled=False)),
+                     ('disabled choice', self.changed(enabled=False, choose_tcp_ports=True)))
+        for name, policy in (*lost, *withdrawn):
             self.assertEqual(policy.database, self.policy().database)
             self.assertEqual(json.loads(self.handlers(policy).query({'view': 'endpoints'})), rows)
             for batch in (first['batch_id'], second['batch_id']):
                 for key in RECOVERY_KEYS:
-                    with self.subTest(policy=name, key=key):
-                        self.assertIn('error', self.without_contact({key: batch}, policy))
+                    with self.subTest(policy=name, key=key, batch=batch):
+                        answer = self.without_contact({key: batch}, policy)
+                        # Continuing the first batch again only recovers its saved successor.
+                        contact = key == 'continue_batch_id' and batch == second['batch_id']
+                        self.assertEqual('error' in answer, (name, policy) in lost or contact, answer)
+                        self.assertFalse(answer.get('collection_performed'), answer)
             self.assertEqual(self.history(), before)
         self.assertEqual(self.without_contact({'preview_batch_id': second['batch_id']})['state'], 'ready')
+
+    def test_port_choice_checks_named_ports_on_every_route_without_listing_them(self):
+        self.grant.clear()
+        self.grant.update(enabled=True, choose_tcp_ports=True)
+        scope, = json.loads(self.handlers().command('status'))['configured_scopes']
+        self.assertEqual((scope['endpoint_ports'], scope['endpoint_choose_tcp_ports'],
+                          scope['endpoint_choose_udp_ports']), ([], True, False))
+        routes = ((lambda: self.handlers().check_endpoints({'network': 'lab', 'tcp_ports': [22, 2222]}), SSH),
+                  (lambda: self.handlers().command('check-endpoints lab --tcp-ports 445'), {('tcp', 445)}),
+                  (lambda: self.cli(['check-endpoints', 'lab', '--tcp-ports', '2222,22']), SSH))
+        for index, (route, expected) in enumerate(routes):
+            with self.subTest(route=index):
+                result, contacts = self.run_with(route)
+                self.assertTrue(result['queryable'], result)
+                self.assertEqual({(protocol, port) for _, protocol, port in contacts}, expected)
+                self.assertEqual(len(contacts), 254 * len(expected))
+        plan = self.without_contact({'network': 'lab', 'tcp_ports': [3389], 'plan_only': True})
+        self.assertEqual((plan['selected_ports'], plan['eligible_count']), ({'tcp': [3389], 'udp': []}, 254))
+        before = self.history()
+        too_many = list(range(8000, 8017))
+        for params, reason in (({}, 'name the ports'), ({'plan_only': True}, 'name the ports'),
+                               ({'tcp_ports': [4403]}, 'endpoint_choose_tcp_ports'),
+                               ({'tcp_ports': [22, 4403]}, 'endpoint_choose_tcp_ports'),
+                               # Each protocol has its own switch.
+                               ({'udp_ports': [21027]}, 'endpoint_choose_udp_ports'),
+                               ({'tcp_ports': [22], 'udp_ports': [53]}, 'endpoint_choose_udp_ports'),
+                               ({'tcp_ports': too_many}, 'limits.observations'),
+                               ({'tcp_ports': list(range(8000, 8033))}, '1..32'),
+                               ({'tcp_ports': [22], 'choose_tcp_ports': True}, 'endpoint arguments:')):
+            with self.subTest(params=params):
+                self.assertIn(reason, self.without_contact({'network': 'lab', **params})['error'])
+        self.assertEqual(self.history(), before)
+        self.grant.update(choose_tcp_ports=False, choose_udp_ports=True)
+        result, contacts = self.check({'network': 'lab', 'udp_ports': [53]})
+        self.assertEqual({(protocol, port) for _, protocol, port in contacts}, {('udp', 53)})
+        for params in ({'udp_ports': [7]}, {'udp_ports': [19]}, {'udp_ports': [4403]}, {'tcp_ports': [22]}):
+            self.assertIn('must be allowed', self.without_contact({'network': 'lab', **params})['error'])
+
+    def test_port_choice_keeps_listed_ports_defaults_and_groups_as_bounded_shorthand(self):
+        del self.grant['defaults']
+        self.grant['choose_tcp_ports'] = True
+        self.grant['groups'] = {'web': {'tcp_ports': [80, 443]}}
+        listed = {('tcp', 22), ('tcp', 445), ('tcp', 2222), ('tcp', 8006), ('udp', 21027)}
+        for params, expected in (({}, listed), ({'group': 'web'}, {('tcp', 80), ('tcp', 443)})):
+            with self.subTest(params=params):
+                _, contacts = self.check({'network': 'lab', **params})
+                self.assertEqual({(protocol, port) for _, protocol, port in contacts}, expected)
+        self.grant['defaults'] = {'tcp_ports': [3389]}
+        _, contacts = self.check({'network': 'lab'})
+        self.assertEqual({(protocol, port) for _, protocol, port in contacts}, {('tcp', 3389)})
+
+    def test_port_choice_is_a_strict_private_network_setting(self):
+        listed, chosen = self.policy().networks[0], self.changed(choose_tcp_ports=True).networks[0]
+        # An existing restricted list means what it did; only the new switch widens it.
+        self.assertFalse(listed.endpoint_allows('tcp', 443) or listed.endpoint_allows('udp', 22000))
+        self.assertTrue(chosen.endpoint_allows('tcp', 443))
+        self.assertFalse(chosen.endpoint_allows('udp', 443) or chosen.endpoint_allows('tcp', 4403))
+        for value in (1, 'true', None, [22]):
+            for key in ('choose_tcp_ports', 'choose_udp_ports'):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(config.ConfigError, key):
+                    self.changed(**{key: value})
+        for cidr in ('192.0.2.0/24', '8.8.8.0/24', '100.64.0.0/24', '2001:db8::/64'):
+            for allow_public in (False, True):
+                for enabled in (True, False):
+                    with self.subTest(cidr=cidr, allow_public=allow_public, enabled=enabled), \
+                            self.assertRaisesRegex(config.ConfigError, 'private or link-local'):
+                        self.changed({'cidr': cidr, 'allow_public': allow_public}, enabled=enabled,
+                                     choose_tcp_ports=True)
+        # Listed ports keep working on a deliberately public network.
+        public = self.changed({'cidr': '192.0.2.0/24', 'allow_public': True}, choose_tcp_ports=False)
+        self.assertEqual(self.without_contact({'network': 'lab', 'group': 'ssh', 'plan_only': True},
+                                              public)['selected_ports'], {'tcp': [22, 2222], 'udp': []})
+        self.assertIn('must be allowed', self.without_contact({'network': 'lab', 'tcp_ports': [443]}, public)['error'])
+        paused = self.changed(enabled=False, choose_tcp_ports=True)
+        self.assertFalse(paused.networks[0].endpoints_enabled)
+        self.assertIn('network.endpoints', self.without_contact({'network': 'lab', 'tcp_ports': [22]}, paused)['error'])
+
+    def test_withdrawn_port_choice_stops_unfinished_work_and_never_returns_from_a_record(self):
+        listed = copy.deepcopy(self.grant)
+        self.grant['choose_tcp_ports'] = True
+        saved, contacts = self.partial({'network': 'lab', 'tcp_ports': [3389]})
+        del self.grant['choose_tcp_ports']
+        self.assertEqual(self.grant, listed)
+        before = self.history()
+        refused = self.without_contact({'continue_batch_id': saved['batch_id']})
+        self.assertIn('network.endpoints.tcp_ports', refused['error'])
+        self.assertIn('must be allowed', self.without_contact({'network': 'lab', 'tcp_ports': [3389]})['error'])
+        self.assertEqual(self.history(), before)
+        # Listing just that port is enough; the saved check does not need the switch back.
+        self.assert_finishes_exactly(saved['batch_id'], contacts, {'tcp': [3389], 'udp': []},
+                                     self.changed(tcp_ports=[3389]))
 
     def tampered(self, batch, *statements):
         with storage.Store(self.policy(), writable=True) as store, store.transaction():
@@ -526,22 +618,17 @@ class EndpointSelectionTests(unittest.TestCase):
                      ("DELETE FROM probes WHERE probe_name LIKE 'tcp_2222_%' AND batch_id=?",))
         saved, _ = self.partial({'network': 'lab', 'group': 'ssh'})
         event = self.event(saved['batch_id'])
-        self.assertEqual(event['endpoint_selection'], {
-            'allowed': {'tcp': [22, 445, 2222, 8006], 'udp': [21027]}, 'selected': {'tcp': [22, 2222], 'udp': []}})
+        self.assertEqual(event, {'completion': 'partial', 'probe_count': 512,
+                                 'endpoint_selection': {'tcp': [22, 2222], 'udp': []}})
         def changed(**parts):
             return storage.encode({**event, 'endpoint_selection': {**event['endpoint_selection'], **parts}})
-        texts = {'record removed': storage.encode({key: event[key] for key in ('completion', 'probe_count')}),
-                 'other ports': changed(selected={'tcp': [445, 8006], 'udp': []}),
-                 'fewer ports': changed(selected={'tcp': [22], 'udp': []}),
-                 'unauthorized port': changed(selected={'tcp': [22, 443], 'udp': []}),
-                 'wrong protocol': changed(selected={'tcp': [], 'udp': [22, 2222]}),
-                 'empty': changed(selected={'tcp': [], 'udp': []}),
-                 'boolean port': changed(selected={'tcp': [True, 22, 2222], 'udp': []}),
-                 'different grant': changed(allowed={'tcp': [22, 2222], 'udp': []}),
+        texts = {'other ports': changed(tcp=[445, 8006]), 'fewer ports': changed(tcp=[22]),
+                 'more ports': changed(tcp=[22, 445, 2222]), 'wrong protocol': changed(tcp=[], udp=[22, 2222]),
+                 'empty': changed(tcp=[]), 'boolean port': changed(tcp=[True, 22, 2222]),
                  'extra field': changed(note='x'), 'wrong shape': storage.encode({'endpoint_selection': [22]}),
                  'not json': 'endpoint_selection',
-                 'whole grant': changed(selected=event['endpoint_selection']['allowed']),
                  'count': storage.encode({**event, 'probe_count': 511}),
+                 'record and count removed': storage.encode({'completion': event['completion']}),
                  'completion': storage.encode({**event, 'completion': 'complete'})}
         for name, text in texts.items():
             with self.subTest(change=name):
@@ -551,17 +638,48 @@ class EndpointSelectionTests(unittest.TestCase):
         duplicate = ("INSERT INTO audit_events SELECT 'second-'||id,operation_id,batch_id,timestamp,actor,action,"
                      "entity_id,details_json FROM audit_events WHERE action='batch_stored' AND batch_id=?",)
         for name, statements in (('event deleted', (('DELETE FROM audit_events WHERE batch_id=?',),)),
-                                 ('event repeated', (duplicate,)), ('probes of one port deleted', drop_port)):
+                                 ('event repeated', (duplicate,)), ('probes of one port deleted', drop_port),
+                                 # A count that fits the smaller evidence still contradicts the listed ports.
+                                 ('port and count removed', (
+                                     *drop_port, (update, storage.encode({**event, 'probe_count': 256}))))):
             with self.subTest(change=name):
                 batch = self.partial({'network': 'lab', 'group': 'ssh'})[0]['batch_id']
                 self.tampered(batch, *statements)
                 self.assert_refused(batch)
-        # The same loss in a batch of every allowed port is damage, never a smaller selection.
-        self.grant.update(tcp_ports=[22, 2222], udp_ports=[], defaults={'tcp_ports': [22]})
-        batch = self.partial({'network': 'lab', 'group': 'ssh'})[0]['batch_id']
-        self.assertEqual(set(self.event(batch)), {'completion', 'probe_count'})
-        self.tampered(batch, *drop_port)
-        self.assert_refused(batch)
+
+    def test_batches_saved_before_ports_were_listed_keep_their_ports_or_refuse_as_damaged(self):
+        update = "UPDATE audit_events SET details_json=? WHERE action='batch_stored' AND batch_id=?"
+        full = {'tcp_ports': [22, 2222], 'udp_ports': [], 'groups': {}, 'defaults': {'tcp_ports': [22]}}
+        self.grant.update(full)
+
+        def older():
+            """The released format: the same evidence, whose event has a count but no ports."""
+            saved, contacts = self.partial({'network': 'lab', 'tcp_ports': [22, 2222]})
+            event = self.event(saved['batch_id'])
+            text = storage.encode({key: event[key] for key in ('completion', 'probe_count')})
+            self.tampered(saved['batch_id'], (update, text))
+            return saved['batch_id'], contacts
+        ssh = {'tcp': [22, 2222], 'udp': []}
+        for change in ({}, {'tcp_ports': [22, 445, 2222]}, {'udp_ports': [21027]}):
+            with self.subTest(change=change):
+                batch, contacts = older()
+                self.assert_finishes_exactly(batch, contacts, ssh, self.changed(**change))
+        batch, _ = older()
+        withdrawn = self.changed(tcp_ports=[22])
+        self.assertEqual(self.without_contact({'preview_batch_id': batch}, withdrawn)['selected_ports'], ssh)
+        self.assertIn('network.endpoints.tcp_ports',
+                      self.without_contact({'continue_batch_id': batch}, withdrawn)['error'])
+        # Lost evidence never turns an older full check into a smaller one, whatever is allowed now.
+        for name, probes in (('one port', "probe_name LIKE 'tcp_2222_%'"), ('one address', "probe_name='tcp_22_9'")):
+            batch, _ = older()
+            self.tampered(batch, ('DELETE FROM endpoint_observations WHERE probe_id IN (SELECT id FROM probes WHERE ' +
+                                  probes + ' AND batch_id=?)',), ('DELETE FROM probes WHERE ' + probes +
+                                                                  ' AND batch_id=?',))
+            for ports in ([22, 2222], [22]):
+                with self.subTest(lost=name, allowed=ports):
+                    self.grant['tcp_ports'] = ports
+                    self.assert_refused(batch)
+            self.grant.update(full)
 
     def test_showing_ports_never_makes_a_sufficient_byte_limit_insufficient(self):
         # Continue builds this preview before it reserves work, so the limit matters there too.
@@ -575,11 +693,12 @@ class EndpointSelectionTests(unittest.TestCase):
                 raw = {**self.raw, 'limits': {**self.raw['limits'], 'output_bytes': limit}}
                 self.assertEqual(self.without_contact(params, self.policy(raw)), expected)
 
-    def test_batches_of_every_allowed_port_keep_their_format_and_meaning(self):
+    def test_batches_of_every_listed_port_record_the_same_ports_however_they_were_named(self):
         defaults, groups = self.grant.pop('defaults'), self.grant.pop('groups')
         result, contacts = self.partial({'network': 'lab'})
         batch = result['batch_id']
-        self.assertEqual(self.event(batch), {'completion': 'partial', 'probe_count': 1280})
+        recorded = {'probe_count': 1280, 'endpoint_selection': {'tcp': [22, 445, 2222, 8006], 'udp': [21027]}}
+        self.assertEqual(self.event(batch), {'completion': 'partial', **recorded})
         self.grant.update(defaults=defaults, groups=groups)
         before = self.history()
         resumed = self.without_contact({'batch_id': batch})
@@ -591,9 +710,8 @@ class EndpointSelectionTests(unittest.TestCase):
         self.assertTrue(second['queryable'], second)
         self.assertEqual(len(new) + len(contacts), 254 * 5)
         self.assertFalse(new & contacts)
-        # Naming every allowed port is the same grid, so it is stored the same way.
-        named, _ = self.check({'network': 'lab', 'tcp_ports': [22, 445, 2222, 8006], 'udp_ports': [21027]})
-        self.assertEqual(self.event(named['batch_id']), {'completion': 'complete', 'probe_count': 1280})
+        named, _ = self.check({'network': 'lab', 'tcp_ports': [8006, 445, 2222, 22], 'udp_ports': [21027]})
+        self.assertEqual(self.event(named['batch_id']), {'completion': 'complete', **recorded})
 
 
 if __name__ == '__main__':

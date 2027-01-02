@@ -216,8 +216,11 @@ class UDPEndpointTests(unittest.TestCase):
         for udp in ((), (22000,)):
             changed = replace(self.policy(), networks=(replace(self.policy().networks[0], endpoint_udp_ports=udp),))
             with patch.object(transport.socket, 'socket', side_effect=AssertionError('changed grid contacted')):
-                for key in ('batch_id', 'preview_batch_id', 'continue_batch_id'):
-                    self.assertIn('error', json.loads(self.handlers(changed).check_endpoints({key: first['batch_id']})))
+                for key in ('batch_id', 'preview_batch_id'):
+                    self.assertNotIn('error', json.loads(
+                        self.handlers(changed).check_endpoints({key: first['batch_id']})))
+                refused = json.loads(self.handlers(changed).check_endpoints({'continue_batch_id': first['batch_id']}))
+                self.assertIn('network.endpoints.udp_ports', refused['error'])
             self.assertEqual(self.history(), before)
         second, next_fixture = self.invoke({'continue_batch_id': first['batch_id']})
         self.assertTrue(second['queryable'], second)

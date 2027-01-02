@@ -59,7 +59,7 @@ class Limits:
 
 @dataclass(frozen=True)
 class PortSelection:
-    """Ports named for each protocol. Naming a port never allows it."""
+    """Ports named for each protocol. Naming a port here never allows it."""
 
     tcp_ports: tuple[int, ...] = ()
     udp_ports: tuple[int, ...] = ()
@@ -81,8 +81,9 @@ class EndpointGroup:
 class Network:
     """One named canonical scope; IPv6 is passive-only.
 
-    endpoint_ports/endpoint_udp_ports are the grant. endpoint_defaults is what a
-    check without a selection uses; None keeps the original meaning, every allowed port.
+    endpoint_ports/endpoint_udp_ports are the allowed ports. endpoint_choose_* lets a
+    check name other ports of that protocol too. endpoint_defaults is what a check
+    without a selection uses; None keeps the original meaning, every listed port.
     """
 
     name: str
@@ -96,11 +97,25 @@ class Network:
     endpoint_udp_ports: tuple[int, ...] = ()
     endpoint_defaults: PortSelection | None = None
     endpoint_groups: tuple[EndpointGroup, ...] = ()
+    endpoint_choose_tcp_ports: bool = False
+    endpoint_choose_udp_ports: bool = False
 
     @property
     def endpoint_methods(self) -> tuple[tuple[str, int], ...]:
-        """One protocol-sensitive selection for admission, scheduling and recovery."""
+        """The listed ports of both protocols; never the ports a check could still choose."""
         return PortSelection(self.endpoint_ports, self.endpoint_udp_ports).methods
+
+    @property
+    def endpoints_enabled(self) -> bool:
+        """Policy load drops lists and choices while endpoints are disabled."""
+        return bool(self.endpoint_methods) or self.endpoint_choose_tcp_ports or self.endpoint_choose_udp_ports
+
+    def endpoint_allows(self, protocol: str, port: int) -> bool:
+        """Today's permission for one port. Excluded ports stay excluded however it was given."""
+        listed, choose, excluded = (
+            (self.endpoint_udp_ports, self.endpoint_choose_udp_ports, EXCLUDED_UDP_PORTS) if protocol == 'udp' else
+            (self.endpoint_ports, self.endpoint_choose_tcp_ports, EXCLUDED_TCP_PORTS))
+        return port not in excluded and (choose or port in listed)
 
 
 @dataclass(frozen=True)
@@ -224,21 +239,32 @@ def _named_ports(raw: object, label: str) -> PortSelection:
     return ports
 
 
-def _endpoint_settings(raw: object) -> dict:
+def _private(scope: IPv4Network | IPv6Network) -> bool:
+    """RFC1918/link-local only, not ipaddress's broader is_private."""
+    return isinstance(scope, IPv4Network) and any(scope.subnet_of(lan) for lan in LAN_SCOPES)
+
+
+def _endpoint_settings(raw: object, scope: IPv4Network | IPv6Network) -> dict:
     """Validate everything; return the Network fields in effect, none while disabled."""
     label = "network.endpoints"
-    endpoints = _object(raw, {"enabled", "tcp_ports", "udp_ports", "defaults", "groups"}, label)
+    choices = ("choose_tcp_ports", "choose_udp_ports")
+    endpoints = _object(raw, {"enabled", "tcp_ports", "udp_ports", "defaults", "groups", *choices}, label)
     enabled = _bool(endpoints.get("enabled", False), "endpoints.enabled")
+    chosen = {"endpoint_" + key: _bool(endpoints.get(key, False), f"{label}.{key}") for key in choices}
+    if any(chosen.values()) and not _private(scope):
+        raise ConfigError(f"{label}.choose_tcp_ports/choose_udp_ports: requires a private or link-local IPv4 cidr, "
+                          "even with allow_public; list the ports for any other network")
     allowed = _port_lists(endpoints, label)
     defaults = _named_ports(endpoints["defaults"], label + ".defaults") if "defaults" in endpoints else None
     groups = tuple(EndpointGroup(name, _named_ports(item, f"{label}.groups.{name}"))
                    for name, item in sorted(_entries(endpoints.get("groups", {}), label + ".groups").items()))
     if not enabled:
         return {}
-    if not allowed.methods:
-        raise ConfigError("network.endpoints: enabled requires nonempty tcp_ports or udp_ports")
+    if not allowed.methods and not any(chosen.values()):
+        raise ConfigError("network.endpoints: enabled requires nonempty tcp_ports or udp_ports, "
+                          "or choose_tcp_ports/choose_udp_ports: true")
     return {"endpoint_ports": allowed.tcp_ports, "endpoint_udp_ports": allowed.udp_ports,
-            "endpoint_defaults": defaults, "endpoint_groups": groups}
+            "endpoint_defaults": defaults, "endpoint_groups": groups, **chosen}
 
 
 def _network(name: str, raw: object) -> Network:
@@ -256,7 +282,7 @@ def _network(name: str, raw: object) -> Network:
         raise ConfigError("network.discovery.icmp_echo: requires ping authorization")
     if ping and not (icmp_echo or ports):
         raise ConfigError("network.discovery.ping: requires icmp_echo or nonempty tcp_ports")
-    endpoints = _endpoint_settings(data.get("endpoints", {}))
+    endpoints = _endpoint_settings(data.get("endpoints", {}), network)
     if endpoints and network.version != 4:
         raise ConfigError("network.endpoints: checks require an IPv4 cidr")
     return Network(name, str(network), passive, ping, icmp_echo, ports, allow_public=allow_public, **endpoints)
@@ -269,8 +295,7 @@ def active_scope_allowed(network: Network) -> bool:
     reading historical evidence. Public opt-in cannot enable IPv6 transport.
     """
     scope = ip_network(network.cidr)
-    return isinstance(scope, IPv4Network) and (network.allow_public or any(
-        scope.subnet_of(lan) for lan in LAN_SCOPES))
+    return isinstance(scope, IPv4Network) and (network.allow_public or _private(scope))
 
 
 def _raw_ports(ports: PortSelection) -> dict:
@@ -279,7 +304,9 @@ def _raw_ports(ports: PortSelection) -> dict:
 
 def _raw_endpoints(network: Network) -> dict:
     """The settings this snapshot stands for, so one validator covers both."""
-    raw = {"enabled": bool(network.endpoint_methods),
+    raw = {"enabled": network.endpoints_enabled,
+           "choose_tcp_ports": network.endpoint_choose_tcp_ports,
+           "choose_udp_ports": network.endpoint_choose_udp_ports,
            **_raw_ports(PortSelection(network.endpoint_ports, network.endpoint_udp_ports)),
            "groups": {group.name: _raw_ports(group.ports) for group in network.endpoint_groups}}
     if network.endpoint_defaults is not None:

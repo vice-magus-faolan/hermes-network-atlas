@@ -14,8 +14,8 @@ import time
 
 from . import endpoints
 from .batches import Probe, _validate_probes, store_batch
-from .config import Limits, NAME_PATTERN, Policy
-from .endpoint_selection import Methods, with_ports
+from .config import Limits, NAME_PATTERN, Network, Policy
+from .endpoint_selection import saved, with_ports
 from .errors import RequestError
 from .host_schedule import Scheduler
 from .host_transport import excluded
@@ -49,7 +49,7 @@ class Lineage:
     excluded_count: int
     grid: dict[str, tuple[str, int]]
     attempted_count: int
-    methods: Methods | None  # the original batch's ports; None means every allowed port
+    network: Network  # exactly the original check's ports, not today's permission
 
     def progress(self) -> dict:
         return {'root_batch_id': self.root, 'runs': self.runs, 'total': sum(self.counts.values()),
@@ -85,12 +85,12 @@ class Reservation:
             raise RequestError('endpoint continuation: matching request-local reservation required')
         _validate_reservation(self.lineage, claim)
         batch = endpoints._owned_batch(store, parent)
-        endpoints.verify_scope(store, batch, self.lineage.methods)
+        endpoints.saved_network(store, batch, self.lineage.network.endpoint_methods)
         if tuple(batch) != tuple(self.lineage.batch):
             raise RequestError('endpoint continuation: reserved parent changed; retain history')
         if child is not None:
             batch = endpoints._owned_batch(store, child)
-            endpoints.verify_scope(store, batch, self.lineage.methods)
+            endpoints.saved_network(store, batch, self.lineage.network.endpoint_methods)
             _validate_link(self.lineage.batch, batch, claim, _selection(claim), self.lineage.remaining)
         return self.lineage.remaining
 
@@ -151,7 +151,7 @@ def _history(store: Store, batch_id: str) -> list:
 def load_lineage(store: Store, batch_id: str, *, allow_unapplied: bool = False) -> Lineage:
     """Validate complete ancestry before selecting work; never prune failed history."""
     chain = _history(store, batch_id)
-    methods = endpoints.saved_methods(store, chain[-1][0])
+    methods = saved(store, chain[-1][0])
     counts: dict[str, int] = dict.fromkeys(endpoints.STATES, 0)
     grid: dict[str, tuple[str, int]] = {}
     remaining, excluded_count, previous = (), 0, None
@@ -159,19 +159,17 @@ def load_lineage(store: Store, batch_id: str, *, allow_unapplied: bool = False) 
     exclusions = None
     for batch, claim in reversed(chain):
         store.check_deadline()
-        endpoints.verify_scope(store, batch, methods)
+        network = endpoints.saved_network(store, batch, methods)
         # Retain batch/claim metadata, not up to 4096 full grids of Probe objects.
         probes = _probes(store, batch)
         selection = _selection(claim) if claim is not None else None
         if previous is not None:
             _validate_link(previous, batch, claim, selection, remaining)
             counts['not_started'] = 0
-        grid = endpoints.validate_probes(store.policy, batch['scope_name'], probes, selection=selection,
-                                         methods=methods)
+        grid = endpoints.validate_probes(store.policy, network, probes, selection=selection)
         _validate_probes(store, batch['collector'], 'network', batch['scope_value'], batch['started_at'],
                          batch['ended_at'], batch['completion'], probes)
         _verify_projection(store, batch, probes, grid, allow_unapplied and batch['id'] == batch_id)
-        network = endpoints._authorized_network(store.policy, batch['scope_name'])
         if exclusions is None:
             exclusions = {name: excluded(network, address) for name, (address, _) in grid.items()}
         for probe in probes:
@@ -184,7 +182,7 @@ def load_lineage(store: Store, batch_id: str, *, allow_unapplied: bool = False) 
         remaining = tuple(sorted(probe.probe_name for probe in probes if probe.outcome == 'not_started'))
         previous = batch
     return Lineage(chain[0][0], chain[-1][0]['id'], len(chain), remaining, counts, excluded_count,
-                   grid, attempted_count, methods)
+                   grid, attempted_count, network)
 
 
 def _verify_projection(store: Store, batch, probes, grid, allow_missing: bool) -> None:
@@ -223,15 +221,15 @@ def _validate_link(parent, child, claim, selection, remaining) -> None:
 
 
 def saved_selection(store: Store, batch: sqlite3.Row, reservation: Reservation | None = None,
-                    ) -> tuple[Methods | None, tuple[str, ...] | None]:
-    """The original batch's ports and, for a continuation, its exact part of that grid."""
+                    ) -> tuple[Network, tuple[str, ...] | None]:
+    """The original check's network and, for a continuation, its exact part of that grid."""
     if reservation is not None:
-        return reservation.lineage.methods, reservation.selection(store, child=batch['id'])
+        return reservation.lineage.network, reservation.selection(store, child=batch['id'])
     claim = _claim(store, 'child_batch_id', batch['id'])
     if claim is None:
-        return endpoints.saved_methods(store, batch), None
+        return endpoints.saved_network(store, batch, saved(store, batch)), None
     # Projection of a continuation must validate the claim and full original intent.
-    return load_lineage(store, batch['id'], allow_unapplied=True).methods, _selection(claim)
+    return load_lineage(store, batch['id'], allow_unapplied=True).network, _selection(claim)
 
 
 def _preview(store: Store, lineage: Lineage) -> dict:
@@ -247,7 +245,6 @@ def _preview(store: Store, lineage: Lineage) -> dict:
         'ready' if lineage.remaining else 'exhausted')
     # Details use the normal query cap; counts describe the complete selection.
     cap = store.policy.limits.result_count
-    network = endpoints._authorized_network(store.policy, lineage.batch['scope_name'], lineage.methods)
     result = {'batch_id': lineage.batch['id'], 'successor_batch_id': child, 'state': state,
               'collection_performed': False, 'progress': lineage.progress(),
               'remaining': [{'address': lineage.grid[name][0], 'port': lineage.grid[name][1],
@@ -255,7 +252,22 @@ def _preview(store: Store, lineage: Lineage) -> dict:
                             for name in lineage.remaining[:cap]],
               'omitted_remaining': max(0, len(lineage.remaining) - cap)}
     response_json(result, store.policy.limits.output_bytes)
-    return with_ports(result, network, store.policy.limits.output_bytes)
+    return with_ports(result, lineage.network, store.policy.limits.output_bytes)
+
+
+def _authorize_remaining(policy: Policy, lineage: Lineage) -> None:
+    """Only pairs about to be contacted need today's permission; finished ports do not.
+
+    All or nothing: skipping a withdrawn port would quietly change the saved check.
+    """
+    network = endpoints.configured_network(policy, lineage.batch['scope_name'], contact=True)
+    pending = {(endpoints.protocol(name), lineage.grid[name][1]) for name in lineage.remaining}
+    withdrawn = sorted({protocol for protocol, port in pending if not network.endpoint_allows(protocol, port)})
+    if withdrawn:
+        raise RequestError('network.endpoints.' + '/'.join(protocol + '_ports' for protocol in withdrawn) +
+                           ': this network no longer allows a port that still has unattempted checks; nothing was '
+                           'reserved or contacted; preview lists the remaining ports; allow them again only if still '
+                           'intended, or start a new check')
 
 
 def _validate_reservation(lineage: Lineage, claim) -> None:
@@ -304,6 +316,7 @@ def _continue(reader: Store, version: int, lineage: Lineage, deadline: float) ->
             if claim is not None:
                 _validate_reservation(lineage, claim)
             else:
+                _authorize_remaining(policy, lineage)
                 # Leave both useful transport time and the existing finalization
                 # reserve AFTER real ancestry validation, before any durable claim.
                 reserve = policy.limits.operation_timeout_seconds / 4
@@ -338,7 +351,9 @@ def _collect(reservation: Reservation, deadline: float) -> dict:
                'collection_performed': True, 'stage': 'uncertain'}
     try:
         selection = reservation.selection(store)
-        network = endpoints.network_policy(policy, lineage.batch['scope_name'], lineage.methods)
+        # The original grid keeps each host's time split unchanged. Only the reserved
+        # selection, authorized just before the reservation, can reach a socket.
+        network = lineage.network
         started = timestamp(utc_now())
         # SQL lock patience is not a CPU/serialization budget: lowering
         # busy_timeout_ms must not remove the post-contact persistence reserve.

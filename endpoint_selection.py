@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Which allowed ports one endpoint check uses, and how its saved batch stays bound to them.
+"""Which ports one endpoint check uses, and which ports a saved batch used.
 
-A selection can only narrow the operator's grant: it becomes a Network holding just
-the chosen ports, so admission, planning, scheduling and the socket boundary all
-apply the same smaller grid. A batch narrower than the grant records both lists in
-its own immutable batch_stored event, written in the batch's transaction. This needs
-no store upgrade. A batch without that record always means every allowed port, so
-missing evidence is never read as a deliberate selection.
+A new check must stay inside today's grant. Its ports become a Network holding just
+those ports, so planning, scheduling and the socket boundary all apply the same grid.
+A saved batch keeps the ports in its own evidence, whatever the policy says today:
+its immutable batch_stored event must describe exactly that evidence. Reading them
+back is not permission to contact them; continuation checks that separately.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import replace
-from ipaddress import ip_network
-import json
 import re
 import sqlite3
 
@@ -27,15 +24,14 @@ OPTIONS = {'--tcp-ports': 'tcp_ports', '--udp-ports': 'udp_ports', '--group': 'g
 PLAN_OPTION = '--plan-only'
 RECORD = 'endpoint_selection'
 PORT_TEXT = r'[1-9][0-9]{0,4}(?:,[1-9][0-9]{0,4})*'
+PROBE_NAME = r'(tcp|udp)_([1-9][0-9]{0,4})_[0-9]{1,3}'
 
 
-def narrow(network: Network, methods: Methods) -> Network:
-    """Keep only these ports of the current grant; refuse any that it does not allow."""
-    chosen = set(methods)
-    if not chosen or not chosen <= set(network.endpoint_methods):
-        raise RequestError('network.endpoints.tcp_ports/udp_ports: selected ports are outside current port policy')
-    return replace(network, endpoint_ports=tuple(port for port in network.endpoint_ports if ('tcp', port) in chosen),
-                   endpoint_udp_ports=tuple(port for port in network.endpoint_udp_ports if ('udp', port) in chosen),
+def only(network: Network, methods: Methods) -> Network:
+    """This network with exactly these ports. Callers decide separately whether they are allowed."""
+    return replace(network, endpoint_ports=tuple(sorted(port for protocol, port in methods if protocol == 'tcp')),
+                   endpoint_udp_ports=tuple(sorted(port for protocol, port in methods if protocol == 'udp')),
+                   endpoint_choose_tcp_ports=False, endpoint_choose_udp_ports=False,
                    endpoint_defaults=None, endpoint_groups=())
 
 
@@ -57,7 +53,7 @@ def with_ports(result: dict, network: Network, maximum: int) -> dict:
 
 
 def requested(network: Network, params: dict) -> Network:
-    """Resolve one new check. Only an omitted selection uses the operator's defaults."""
+    """Resolve one new check. An omitted selection uses configured ports, never every possible port."""
     listed = {key: _ports(key, params[key]) for key in CEILINGS if key in params}
     if 'group' in params:
         if listed:
@@ -67,7 +63,10 @@ def requested(network: Network, params: dict) -> Network:
         return _allowed(network, PortSelection(**listed), '')
     if network.endpoint_defaults is not None:
         return _allowed(network, network.endpoint_defaults, 'network.endpoints.defaults.')
-    return narrow(network, network.endpoint_methods)
+    if not network.endpoint_methods:
+        raise RequestError('tcp_ports/udp_ports: name the ports to check; this network configures no ports '
+                           'for a check that names none')
+    return only(network, network.endpoint_methods)
 
 
 def _ports(key: str, value: object) -> tuple[int, ...]:
@@ -89,13 +88,14 @@ def _group(network: Network, name: object) -> PortSelection:
 
 def _allowed(network: Network, ports: PortSelection, label: str) -> Network:
     """Name the field that reaches outside the grant, never the port."""
-    for key, chosen, allowed, setting in (
-            ('tcp_ports', ports.tcp_ports, network.endpoint_ports, 'endpoint_ports'),
-            ('udp_ports', ports.udp_ports, network.endpoint_udp_ports, 'endpoint_udp_ports')):
-        if not set(chosen) <= set(allowed):
-            raise RequestError(f'{label}{key}: every port must be allowed for this network and protocol; '
-                               f'status lists allowed ports in configured_scopes {setting}')
-    return narrow(network, ports.methods)
+    for key, protocol, chosen, setting in (
+            ('tcp_ports', 'tcp', ports.tcp_ports, 'endpoint_ports'),
+            ('udp_ports', 'udp', ports.udp_ports, 'endpoint_udp_ports')):
+        if not all(network.endpoint_allows(protocol, port) for port in chosen):
+            raise RequestError(f'{label}{key}: every port must be allowed for this network and protocol, and some '
+                               f'are always excluded; status shows configured_scopes {setting} and '
+                               f'endpoint_choose_{key}')
+    return only(network, ports.methods)
 
 
 def from_text(options: dict[str, list[str] | None]) -> dict:
@@ -131,34 +131,24 @@ def from_words(words: Iterable[str]) -> dict | None:
     return {**from_text(options), **plan}
 
 
-def recorded(allowed: Network, selected: Network) -> dict:
-    """Event details binding a narrower batch to its ports and the grant it came from."""
-    if selected.endpoint_methods == allowed.endpoint_methods:
-        return {}
-    return {RECORD: {'allowed': shown(allowed), 'selected': shown(selected)}}
+def saved(store: Store, batch: sqlite3.Row) -> Methods:
+    """Ports an original batch used, proved by its own records and never by today's policy.
 
-
-def saved(store: Store, batch: sqlite3.Row, allowed: Network) -> Methods | None:
-    """Ports saved with an original batch; None means every allowed port.
-
-    Rebuild the complete event from current policy and compare its exact text. Any
-    changed grant, edited list, count or completion, or second event, is refused.
+    The immutable event, written with the batch, counts the evidence and since this
+    feature also lists the ports. Missing or altered evidence therefore refuses; it is
+    never read as a smaller check. Batches from before the list still have the count.
+    Callers then require the complete address grid for these ports.
     """
-    rows = store.connection.execute(
-        "SELECT details_json FROM audit_events WHERE batch_id=? AND action='batch_stored' LIMIT 2",
-        (batch['id'],)).fetchall()
-    texts = [row['details_json'] for row in rows]
-    if not any(isinstance(text, str) and RECORD in text for text in texts):
-        return None
-    try:
-        if len(texts) == 1 and len(texts[0]) <= Limits().output_bytes:
-            ports = json.loads(texts[0])[RECORD]['selected']
-            network = narrow(allowed, PortSelection(tuple(ports['tcp']), tuple(ports['udp'])).methods)
-            count = ip_network(network.cidr).num_addresses * len(network.endpoint_methods)
-            if texts[0] == encode({'completion': batch['completion'], 'probe_count': count,
-                                   **recorded(allowed, network)}):
-                return network.endpoint_methods
-    except (KeyError, TypeError, ValueError, RecursionError):
-        pass  # Malformed records and ports that are no longer allowed get one answer.
-    raise RequestError('endpoint policy: saved port selection must match its original record and the network, '
-                       'CIDR and allowed ports now in policy; retain history')
+    names = [row[0] for row in store.connection.execute(
+        'SELECT probe_name FROM probes WHERE batch_id=? LIMIT ?', (batch['id'], Limits().observations + 1))]
+    events = [row[0] for row in store.connection.execute(
+        "SELECT details_json FROM audit_events WHERE batch_id=? AND action='batch_stored' LIMIT 2", (batch['id'],))]
+    parts = [re.fullmatch(PROBE_NAME, name) if isinstance(name, str) else None for name in names]
+    methods = tuple(sorted({(part[1], int(part[2])) for part in parts if part is not None}))
+    if methods and None not in parts:
+        counted = {'completion': batch['completion'], 'probe_count': len(names)}
+        listed = {protocol: [port for name, port in methods if name == protocol] for protocol in ('tcp', 'udp')}
+        if events in ([encode({**counted, RECORD: listed})], [encode(counted)]):
+            return methods
+    raise RequestError('endpoint evidence: saved results and their original record must agree; '
+                       'retain history and start a new check if needed')

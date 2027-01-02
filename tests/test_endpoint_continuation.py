@@ -219,14 +219,21 @@ class ContinuationTests(unittest.TestCase):
                 changed = replace(self.policy, networks=(replace(self.policy.networks[0], endpoint_ports=(
                     tuple(ports + [22000]) if len(ports) == 4 else tuple(ports[:-1]))),))
                 revoked = replace(self.policy, networks=())
-                for denied in (changed, revoked):
+                for denied, selections in (
+                        (changed, ('batch_id', 'preview_batch_id')),
+                        (revoked, ('batch_id', 'preview_batch_id', 'continue_batch_id'))):
                     with patch.object(transport.socket, 'socket', side_effect=AssertionError('denied contacted')):
                         self.assertEqual(json.loads(self.handler(denied).query(
                             {'view': 'endpoints', 'batch_id': batch}))['endpoints'], rows)
                         status = json.loads(self.handler(denied).command('status'))
                         self.assertGreaterEqual(status['endpoint_observation_count'], len(rows))
-                        for selection in ('batch_id', 'preview_batch_id', 'continue_batch_id'):
-                            refused = json.loads(self.handler(denied).check_endpoints({selection: batch}))
+                        # A changed port list leaves the saved check readable and recoverable.
+                        for selection in selections:
+                            answer = json.loads(self.handler(denied).check_endpoints({selection: batch}))
+                            self.assertEqual('error' in answer, denied is revoked, answer)
+                        if len(ports) == 5:
+                            # The withdrawn fifth port still has unattempted checks.
+                            refused = json.loads(self.handler(denied).check_endpoints({'continue_batch_id': batch}))
                             self.assertIn('error', refused)
                     self.assertEqual(self.history(), history)
                 with patch.object(transport.socket, 'socket', side_effect=AssertionError('preview contacted')):
@@ -359,9 +366,12 @@ class ContinuationTests(unittest.TestCase):
         before = self.history()
         with patch.object(transport, 'begin_endpoint', side_effect=AssertionError('revoked child contacted')):
             for policy in policies:
+                # Withdrawn ports stop new contact; only a lost owner or network stops recovery.
+                same_network = policy.home == self.home and policy.networks and policy.networks[0].cidr == network.cidr
                 for key in ('preview_batch_id', 'continue_batch_id', 'batch_id'):
                     result = json.loads(self.handler(policy).check_endpoints({key: second['batch_id']}))
-                    self.assertIn('error', result, (policy, key, result))
+                    self.assertEqual('error' in result, key == 'continue_batch_id' or not same_network,
+                                     (policy, key, result))
         self.assertEqual(self.history(), before)
 
     def test_saved_links_reject_wrong_identity_scope_selection_and_invalid_times(self):
@@ -673,9 +683,11 @@ class ContinuationTests(unittest.TestCase):
         before = self.history()
         with patch.object(transport, 'begin_endpoint', side_effect=AssertionError('invalid intent contacted')):
             for policy in policies:
+                ports_only = policy.networks and policy.networks[0].endpoint_ports != network.endpoint_ports
                 for key in ('preview_batch_id', 'continue_batch_id'):
                     result = json.loads(self.handler(policy).check_endpoints({key: first['batch_id']}))
-                    self.assertIn('error', result, (policy, key, result))
+                    self.assertEqual('error' in result, key == 'continue_batch_id' or not ports_only,
+                                     (policy, key, result))
                     if policy.limits.observations == 1:
                         self.assertIn('limits.observations', result['error'])
                         self.assertIn('check the configured limit against the original grid', result['error'])
